@@ -156,19 +156,7 @@ pub(crate) fn cache_prune(cache: &Path, older_than: Option<u32>, dry_run: bool) 
         let verb = if dry_run { "would delete" } else { "deleted" };
         println!("{}\t{verb} ({why}, {})", e.db.display(), mb(e.bytes));
         if !dry_run {
-            // 旧 format は repo が生きている = 次に触った時に heal で焼き直される。bake 済みの
-            // `.scip` は高価 (RA を数十秒 / peak ~5GB) なので、その焼き直しで再利用できるよう残す。
-            // root 消失 / 旧版は repo ごと無いので .scip も道連れでいい。
-            let keep = (e.status == CacheStatus::LegacyFile).then(|| PathBuf::from(scip_path_of(&e.db.to_string_lossy())));
-            for p in cache_sidecars(&e.db) {
-                if Some(&p) == keep.as_ref() {
-                    continue;
-                }
-                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-                if let Err(err) = r {
-                    eprintln!("# ⚠ cannot delete {}: {err}", p.display());
-                }
-            }
+            delete_entry(e);
         }
     }
     let kept = entries.len() - n;
@@ -178,6 +166,44 @@ pub(crate) fn cache_prune(cache: &Path, older_than: Option<u32>, dry_run: bool) 
         println!("# reclaimed {n} index / {} ({kept} kept).", mb(freed));
     }
     n
+}
+
+/// index 1 つを sidecar ごと消す。旧 format は repo が生きている = 次に触った時に heal で焼き直される。
+/// bake 済みの `.scip` は高価 (RA を数十秒 / peak ~5GB) なので、その焼き直しで再利用できるよう残す。
+/// root 消失 / 旧版は repo ごと無いので .scip も道連れでいい。
+fn delete_entry(e: &CacheEntry) {
+    let keep = (e.status == CacheStatus::LegacyFile).then(|| PathBuf::from(scip_path_of(&e.db.to_string_lossy())));
+    for p in cache_sidecars(&e.db) {
+        if Some(&p) == keep.as_ref() {
+            continue;
+        }
+        let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        if let Err(err) = r {
+            eprintln!("# ⚠ cannot delete {}: {err}", p.display());
+        }
+    }
+}
+
+/// 自動掃除の猶予: repo が消えてから (= 最後の update から) この日数を過ぎた index だけ消す。
+/// 外付け disk を外している間や、一時的な移動で焼き直し (+ bake の喪失) にならないように。
+pub(crate) const AUTO_PRUNE_IDLE_DAYS: u32 = 7;
+
+/// 新しい index を作った直後に呼ぶ自動掃除。cache が増えるのはこの時だけなので、増える所で片付ければ
+/// 溜まり続けない (worktree / scratchpad の使い捨て repo が 1 つ 10〜20MB を置いていく。実測 55 db 中 20 が
+/// root 消失で 339MB)。消すのは root 消失だけ — 旧版 / 旧 format は repo が生きていれば次に触った時に heal
+/// されるので手動 `cache prune` に任せる。全 db を readonly で開く (~80ms / 55 db、full index に比べて誤差)。
+/// 消した時だけ stderr 用の 1 行を返す。
+pub(crate) fn auto_prune(cache: &Path, idle_days: u32) -> Option<String> {
+    let gone: Vec<CacheEntry> = cache_entries(cache)
+        .into_iter()
+        .filter(|e| e.status == CacheStatus::RootMissing && age_days(e.built_at) >= idle_days)
+        .collect();
+    if gone.is_empty() {
+        return None;
+    }
+    gone.iter().for_each(delete_entry);
+    let freed: u64 = gone.iter().map(|e| e.bytes).sum();
+    Some(format!("# cache: removed {} index of repos gone for {idle_days}+ days ({}). Inventory: `kenning cache ls`", gone.len(), mb(freed)))
 }
 
 /// `cache [ls|prune] [--older-than <日数>] [--dry-run]` — 自動導出 db の棚卸し/掃除。

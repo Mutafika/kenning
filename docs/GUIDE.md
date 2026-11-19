@@ -80,7 +80,7 @@ kenning changes --since HEAD        # **semantic diff** of uncommitted work (a m
                                     #   baseline, independently per caller) or `--since <token>`. Snapshots live in `<db>.changes/`
                                     #   (pruned automatically)
 kenning stats [path:<substr>]       # size and resolution breakdown (in-repo confirmed rate + external / same-named / by value / macro)
-kenning cache [ls|prune] [--older-than D] [--dry-run]  # inventory / cleanup of the automatic dbs (reclaims missing repos and old versions)
+kenning cache [ls|prune] [--older-than D] [--dry-run]  # inventory / cleanup of the automatic dbs (reclaims missing repos and old versions; dbs of repos gone 7+ days are also removed automatically whenever a new db is created)
 ```
 
 What gets indexed follows **the same rules as rg** (respects .gitignore / .ignore / hidden dirs; `target/` and
@@ -133,7 +133,9 @@ wait, log in `<db>.auto-bake.log`). On an active repo the benefit otherwise fade
 rate 80.2% → 18.5% after 193 files changed).
 It does not start: within 30 min of the previous start / when load ≥ CPU count / when free memory is short (the bake's
 own gate) / while another bake runs.
-**Disable with `KENNING_AUTO_BAKE=0`** (`KENNING_NO_AUTO=1` also stops it). The one stderr line tells you the state.
+**Disable with `KENNING_AUTO_BAKE=0`** (`KENNING_NO_AUTO=1` also stops it). It says one stderr line when it starts a
+bake and stays quiet while it waits (interval / another bake) — a failed bake is flagged with ⚠ on every query instead.
+"Off" and "load is high" are said at most once per 30 min.
 
 **When a bake keeps failing**, every query says so on stderr until a bake succeeds — otherwise the repo silently drops
 to syn precision (enchudb went 7 weeks unnoticed):

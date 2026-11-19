@@ -22,21 +22,17 @@ pub(crate) fn read_bake_failure(db: &str) -> Option<BakeFailure> {
     let s = std::fs::read_to_string(bake_fail_marker(db)).ok()?;
     let field = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('\t')).map(str::to_string);
     let n = |k: &str| field(k).and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some(BakeFailure { since: n("since"), last: n("last"), last_ok: n("last_ok"), reason: field("reason").unwrap_or_default() })
+    // v0.7.3 は未 bake の欠損を u32::MAX (2106-02-07) で書いた。その file は次の成功まで残るので読む側でも 0 に戻す。
+    let last_ok = Some(n("last_ok")).filter(|&v| v != u64::from(u32::MAX)).unwrap_or(0);
+    Some(BakeFailure { since: n("since"), last: n("last"), last_ok, reason: field("reason").unwrap_or_default() })
 }
 
 /// 失敗を記録 (連続失敗なら `since` は最初の時刻のまま)。`last_ok` は db の meta の baked_at。
 pub(crate) fn record_bake_failure(db: &str, reason: &str) {
     let now = u64::from(now_secs());
     let since = read_bake_failure(db).map(|f| f.since).filter(|&s| s > 0).unwrap_or(now);
-    let last_ok = Database::open_readonly(db)
-        .ok()
-        .and_then(|d| {
-            let mt = d.get_table("meta")?;
-            let e = mt.all().find().ok()?.into_iter().next()?;
-            Some(num(mt.entity(e).get("baked_at")) as u64)
-        })
-        .unwrap_or(0);
+    // num() は欠損 (= 一度も成功していない) を u32::MAX にするので使わない (「last good bake 2106-02-07」になった)
+    let last_ok = Database::open_readonly(db).ok().map_or(0, |d| u64::from(baked_at_of(&d)));
     let reason = reason.lines().next().unwrap_or("").replace('\t', " ");
     let _ = std::fs::write(bake_fail_marker(db), format!("since\t{since}\nlast\t{now}\nlast_ok\t{last_ok}\nreason\t{reason}\n"));
 }

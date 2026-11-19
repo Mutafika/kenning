@@ -199,7 +199,8 @@ kenning --version                   バージョン
   tokio は call-site の 47% が std / dep）。`stats` は内訳（外部 / 同名複数 / 値渡し /
   マクロ）も一緒に出す。
 - **index は派生物。** `~/.cache/kenning/` に住み、repo の中には入らず、repo root で
-  keying。いつ消してもよい — 次の質問で建て直す。
+  keying。いつ消してもよい — 次の質問で建て直す。消えた repo (worktree・使い捨て dir) の
+  index は、7 日経つと新しい index を作るついでに自動で消える。
 - **repo 横断。** SCIP symbol は大域的に一意（crate + version）なので、`across` はある
   repo の定義 symbol を、index 済み全 repo の外部参照テーブルと join する — 単一
   workspace の language server にはできない repo 跨ぎの find-references。

@@ -454,6 +454,10 @@ pub(crate) fn bake_dir_marker(db: &str) -> String {
 fn auto_bake_log(db: &str) -> String {
     format!("{db}.auto-bake.log") // `<db>.` prefix = cache prune の道連れ対象
 }
+/// Off / 高負荷の告知を最後に出した時刻 (mtime)。毎 query 同じ行を出さないための記録。
+fn auto_bake_notice(db: &str) -> String {
+    format!("{db}.auto-bake.notice")
+}
 
 /// 自動 bake の可否。
 #[derive(Debug, PartialEq)]
@@ -484,6 +488,25 @@ pub(crate) fn auto_bake_gate(off: bool, since_last: Option<u64>, lock_busy: bool
         Some(l) if l >= AUTO_BAKE_MAX_LOAD_PER_CPU => AutoBake::Busy(l),
         _ => AutoBake::Go, // 測れない時は bake 側の空きメモリゲートに任せる
     }
+}
+
+/// 判定を stderr に言うか (`since_notice` = Off / 高負荷を前回言ってからの秒)。stderr は毎 query agent の
+/// context に入るので、打つ手の無い同じ行を繰り返さない:
+/// - 起動 (Go) は言う (精度が一時的に落ちている理由になる)。
+/// - 間隔待ち / 別の bake 中は黙る。起動した時に 1 行言ってあり、失敗すれば bake-fail の ⚠ が毎回出る (#18)。
+///   別の bake 中は log を作らない = 30 分の時計を進めない → 空いたら次の query ですぐ焼いて、その時に言う。
+/// - Off / 高負荷は状態が続く限り毎 query 当たるので、interval に 1 回だけ言う。
+pub(crate) fn auto_bake_should_say(gate: &AutoBake, since_notice: Option<u64>) -> bool {
+    match gate {
+        AutoBake::Go => true,
+        AutoBake::Throttled(_) | AutoBake::LockBusy => false,
+        AutoBake::Off | AutoBake::Busy(_) => since_notice.is_none_or(|s| s >= AUTO_BAKE_INTERVAL_SECS),
+    }
+}
+
+/// path の mtime から今までの秒。無ければ None。
+fn secs_since_modified(path: &str) -> Option<u64> {
+    mtime_secs(Path::new(path)).map(|m| u64::from(now_secs().saturating_sub(m)))
 }
 
 /// マシン共通の bake lock (`<cache>/bake.lock`) を生きた process が持っていればその pid。
@@ -528,15 +551,21 @@ fn auto_bake_with(db: &str, dir: &str, head: String) {
         return;
     }
     let log = auto_bake_log(db);
-    let since_last = std::fs::metadata(&log).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs());
     let off = auto_bake_off();
-    let busy_pid = if off { None } else { bake_lock_holder(db) };
-    match auto_bake_gate(off, since_last, busy_pid.is_some(), if off { None } else { load_per_cpu() }) {
-        AutoBake::Off => eprintln!("{head} → run `kenning bake` (auto-bake is off: KENNING_AUTO_BAKE=0)"),
-        AutoBake::Throttled(rest) => eprintln!("{head} → auto-bake already started / waiting for the interval ({} min left, log {log})", rest.div_ceil(60)),
-        // 起動しない = log を作らない = 30 分の時計を進めない → 空いたら次の query ですぐ焼く (列は作らない)。
-        AutoBake::LockBusy => eprintln!("{head} → another bake is running (pid {}) → will start on a later query once it is free", busy_pid.unwrap_or_default()),
-        AutoBake::Busy(l) => eprintln!("{head} → load is high (load/CPU {l:.2}), skipping auto-bake. Run `kenning bake`"),
+    let busy = !off && bake_lock_holder(db).is_some();
+    let gate = auto_bake_gate(off, secs_since_modified(&log), busy, if off { None } else { load_per_cpu() });
+    let notice = auto_bake_notice(db);
+    if !auto_bake_should_say(&gate, secs_since_modified(&notice)) {
+        return;
+    }
+    let say_and_mark = |what: String| {
+        eprintln!("{head} → {what}");
+        let _ = std::fs::write(&notice, ""); // 次に言うのは interval 後
+    };
+    match gate {
+        AutoBake::Throttled(_) | AutoBake::LockBusy => {} // 黙る (auto_bake_should_say)
+        AutoBake::Off => say_and_mark("run `kenning bake` (auto-bake is off: KENNING_AUTO_BAKE=0)".to_string()),
+        AutoBake::Busy(l) => say_and_mark(format!("load is high (load/CPU {l:.2}), auto-bake postponed to a later query (`kenning bake` forces it)")),
         AutoBake::Go => {
             let target = std::fs::read_to_string(bake_dir_marker(db)).ok().map(|s| s.trim().to_string()).filter(|s| Path::new(s).is_dir()).unwrap_or_else(|| dir.to_string());
             match spawn_auto_bake(&target, &log) {

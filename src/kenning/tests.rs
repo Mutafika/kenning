@@ -469,6 +469,34 @@ use super::*;
         }
     }
 
+    /// 自動掃除 (新しい index を作った直後): repo が消えて猶予日数を過ぎた index だけを sidecar ごと消す。
+    /// 生きている repo と、消えて間もない repo (猶予内) は残す。何も消さなければ告知行も出さない。
+    #[test]
+    fn auto_prune_removes_only_index_whose_root_is_gone_past_the_grace() {
+        let cache = tmp_tree("autoprune");
+        let (root_a, _) = indexed_fixture("autoprune-a");
+        let (root_b, _) = indexed_fixture("autoprune-b");
+        let db_a = cache.join("a-00000001.db").to_string_lossy().to_string();
+        let db_b = cache.join("b-00000002.db").to_string_lossy().to_string();
+        run_index(&root_a.to_string_lossy(), &db_a, None);
+        run_index(&root_b.to_string_lossy(), &db_b, None);
+        let log_b = cache.join("b-00000002.db.auto-bake.log");
+        std::fs::write(&log_b, b"x").unwrap(); // sidecar も道連れ
+        assert_eq!(auto_prune(&cache, 0), None, "全 repo が生きていれば何もしない (行も出さない)");
+
+        std::fs::remove_dir_all(&root_b).unwrap();
+        assert_eq!(auto_prune(&cache, 1), None, "消えて間もない (猶予内) は残す");
+        assert!(Path::new(&db_b).exists());
+
+        let line = auto_prune(&cache, 0).expect("猶予を過ぎたら消して 1 行言う");
+        assert!(line.contains("removed 1 index"), "{line}");
+        assert!(!Path::new(&db_b).exists() && !log_b.exists());
+        assert!(Path::new(&db_a).exists(), "生きている repo の index は残す");
+        for d in [&cache, &root_a] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     #[test]
     fn text_containers_md_tracks_heading_hierarchy() {
         let src = "# 設計原則\nintro\n## 紐が本質\nbody\n### 詳細\nx\n## 別の節\ny\n#notaheading\n";
@@ -947,6 +975,20 @@ fn auto_bake_gate_respects_switch_interval_and_load() {
     assert_eq!(auto_bake_gate(false, Some(60), true, Some(0.1)), AutoBake::Throttled(AUTO_BAKE_INTERVAL_SECS - 60));
 }
 
+/// 自動 bake の告知は毎 query 繰り返さない: 起動は言う、間隔待ち / 別の bake 中は黙る
+/// (打つ手が無い同じ行が毎回 agent の context に入っていた)。Off / 高負荷は interval に 1 回だけ。
+#[test]
+fn auto_bake_notice_is_not_repeated_on_every_query() {
+    assert!(auto_bake_should_say(&AutoBake::Go, Some(0)));
+    assert!(!auto_bake_should_say(&AutoBake::Throttled(60), None));
+    assert!(!auto_bake_should_say(&AutoBake::LockBusy, None));
+    for g in [AutoBake::Off, AutoBake::Busy(2.0)] {
+        assert!(auto_bake_should_say(&g, None), "初回は言う: {g:?}");
+        assert!(!auto_bake_should_say(&g, Some(60)), "直近に言った: {g:?}");
+        assert!(auto_bake_should_say(&g, Some(AUTO_BAKE_INTERVAL_SECS)), "間隔が空いたらもう一度: {g:?}");
+    }
+}
+
 #[test]
 fn parse_load1_reads_macos_and_linux_formats() {
     assert_eq!(parse_load1("{ 8.21 8.46 8.77 }"), Some(8.21));
@@ -1084,6 +1126,21 @@ fn bake_failure_is_recorded_kept_since_first_and_cleared() {
     clear_bake_failure(&db);
     assert!(bake_failure_warning(&db).is_none());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// db は在るが一度も bake が成功していない (meta に baked_at が無い) 時も「成功した bake 無し」と言う。
+/// 欠損を u32::MAX に読んで「last good bake 2106-02-07」と出していた。
+#[test]
+fn bake_failure_on_a_never_baked_index_says_never() {
+    let (root, db) = indexed_fixture("bakefail-never");
+    record_bake_failure(&db, "rust-analyzer not found");
+    assert_eq!(read_bake_failure(&db).unwrap().last_ok, 0);
+    let w = bake_failure_warning(&db).unwrap();
+    assert!(w.contains("never baked successfully") && !w.contains("2106"), "{w}");
+    // v0.7.3 が書いた欠損値入りの file も読む側で「無し」に戻す
+    std::fs::write(bake_fail_marker(&db), "since\t951868800\nlast\t951868800\nlast_ok\t4294967295\nreason\tx\n").unwrap();
+    assert_eq!(read_bake_failure(&db).unwrap().last_ok, 0);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// 複数の crate root から届く file を名指しする (#19)。tests/common の定番形、`#[path]`、inline module の入れ子。

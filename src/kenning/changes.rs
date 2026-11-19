@@ -480,7 +480,7 @@ fn sinfo_snap_snapshot(db: &str, root: &str, spec: &str) -> Result<(Snapshot, St
 }
 
 /// 今の index の bake 時刻 (0 = 未 bake)。snapshot 同士の精度が揃っているかの判定に使う。
-fn baked_at_of(db: &Database) -> u32 {
+pub(crate) fn baked_at_of(db: &Database) -> u32 {
     db.get_table("meta")
         .and_then(|t| t.all().find().ok()?.into_iter().next())
         .and_then(|e| match db.get_table("meta")?.entity(e).get("baked_at") {

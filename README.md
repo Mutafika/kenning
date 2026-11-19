@@ -209,7 +209,9 @@ wrong:
   precision (47 % of tokio's call-sites are external). `stats` prints the breakdown too
   (external / same-name-ambiguous / value-ref / macro-token).
 - **The index is a derived artifact.** It lives in `~/.cache/kenning/`, never in your
-  repo, keyed by repo root. Delete it any time; it rebuilds on the next question.
+  repo, keyed by repo root. Delete it any time; it rebuilds on the next question. Indexes of
+  repos that are gone (worktrees, scratch dirs) are removed automatically 7 days later, whenever
+  a new index is created.
 - **Cross-repo.** SCIP symbols are globally unique (crate + version), so `across` joins
   definition symbols in one repo against external-reference tables of every other indexed
   repo — repo-crossing find-references that a single-workspace language server cannot do.

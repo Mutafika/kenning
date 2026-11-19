@@ -183,6 +183,10 @@ pub(crate) fn parse_opts(args: &[String]) -> Opts {
                 // bake 済み .scip が隣に残っていれば (cache prune は意図的に残す) 精度を引き継ぐ。
                 ensure_index(&root.to_string_lossy(), &db, scip_sidecar_of(&db).as_deref());
                 STALE_CHECKED.store(true, Ordering::Relaxed); // 今作ったばかり = 最新
+                // db が 1 つ増えた所で、repo が消えて久しい db を片付ける (cache が溜まり続けない)。
+                if let Some(line) = Path::new(&db).parent().and_then(|c| auto_prune(c, AUTO_PRUNE_IDLE_DAYS)) {
+                    eprintln!("{line}");
+                }
             }
         } else {
             maybe_auto_update(&db, auto_root.as_deref()); // auto-update: 古ければ増分してから答える
