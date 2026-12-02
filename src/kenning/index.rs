@@ -284,6 +284,24 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     let vocab_max = (call_cap + sym_cap * 4 + file_cap + dir_cap + extref_cap).saturating_mul(vocab_mult);
     let opts = GrowableOptions { max_entities, vocab_max_entries: Some(vocab_max), ..Default::default() };
     let mut db = Database::create_growable_with(tmp, opts).unwrap();
+    // meta / dir は毎クエリの鮮度確認で `all()` する小さい表なので **先に** 作る (eid 空間の先頭に置く)。
+    // enchudb の `all()` は表の代表列を eid 0 から その表の末尾まで舐める (O(表の位置)) ので、大きい表の
+    // 後ろに置くと 1 行の meta でも数十万セルを舐めていた (enchudb の repo で 1 回 ~0.5ms × meta 3 回 + dir)。
+    // 自己記述メタ (1 行): どの root をいつ index したか。staleness 警告と `update <db>` に使う。
+    db.table("meta")
+        .tag("root") // index した絶対 dir
+        .number("built_at") // index 時刻 (unix 秒)
+        .number("nfiles")
+        .number("ver") // INDEX_VER (意味論の版。違えば増分せず full 再 index)
+        .number("baked_at") // SCIP bake 時刻 (0 = 未 bake)。freshness 2層の SCIP 側
+        .number("bake_peak_mb") // 前回 bake の peak RSS (次回ゲートの見積り)
+        .number("upd_since_bake") // bake 後に増分 update したファイル数 (閾値で bake 推奨)
+        .with_capacity(16)
+        .build()
+        .unwrap();
+    // walk で通過した dir (root 含む)。鮮度判定の dir ゲート用 — dir の mtime は直下 entry の増減 /
+    // rename で動くので、全既知 dir が index 時刻より古ければ file の集合は不変と言える (fs_gate)。
+    db.table("dir").tag("path").with_capacity(dir_cap).build().unwrap();
     db.table("file")
         .tag("path")
         .tag("crate_")
@@ -393,21 +411,6 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         .with_capacity(field_cap)
         .build()
         .unwrap();
-    // 自己記述メタ (1 行): どの root をいつ index したか。staleness 警告と `update <db>` に使う。
-    db.table("meta")
-        .tag("root") // index した絶対 dir
-        .number("built_at") // index 時刻 (unix 秒)
-        .number("nfiles")
-        .number("ver") // INDEX_VER (意味論の版。違えば増分せず full 再 index)
-        .number("baked_at") // SCIP bake 時刻 (0 = 未 bake)。freshness 2層の SCIP 側
-        .number("bake_peak_mb") // 前回 bake の peak RSS (次回ゲートの見積り)
-        .number("upd_since_bake") // bake 後に増分 update したファイル数 (閾値で bake 推奨)
-        .with_capacity(16)
-        .build()
-        .unwrap();
-    // walk で通過した dir (root 含む)。鮮度判定の dir ゲート用 — dir の mtime は直下 entry の増減 /
-    // rename で動くので、全既知 dir が index 時刻より古ければ file の集合は不変と言える (fs_gate)。
-    db.table("dir").tag("path").with_capacity(dir_cap).build().unwrap();
 
     let file_t = db.get_table("file").unwrap();
     let dir_t = db.get_table("dir").unwrap();

@@ -2,12 +2,49 @@
 
 use super::*;
 
+/// 読むだけで開いた db。**drop しない** — 答えたら process ごと終わるので、Engine の drop (munmap と
+/// 円柱の解放、enchudb の repo の callers で 1 問の 7% 前後) は OS に任せる。readonly は drop で何も
+/// 書かない (schema の persist は書き手だけ)。test は 1 process で何百回も開くので普通に drop する
+/// (fd と mmap を溜めない)。
+pub(crate) struct RoDb(std::mem::ManuallyDrop<Database>);
+
+impl std::ops::Deref for RoDb {
+    type Target = Database;
+    fn deref(&self) -> &Database {
+        &self.0
+    }
+}
+
+impl Drop for RoDb {
+    fn drop(&mut self) {
+        if cfg!(test) {
+            // SAFETY: drop はここで 1 回きり、以後 self.0 には触らない
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.0) }
+        }
+    }
+}
+
+thread_local! {
+    /// 鮮度確認 (maybe_auto_update) が開いて「新しいまま」と確かめた readonly。open_ro が受け取って
+    /// 同じ db を 2 回開かない (enchudb の repo で open 1 回 ~0.9ms)。
+    pub(crate) static PREOPENED: std::cell::RefCell<Option<(String, Database)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 鮮度を確かめ終えた readonly を open_ro に渡す。update / heal した後の db は渡さない (中身が変わっている)。
+pub(crate) fn stash_ro(db_path: &str, db: Database) {
+    PREOPENED.with(|p| *p.borrow_mut() = Some((db_path.to_string(), db)));
+}
+
 /// index を read-only で開く。無い/壊れているときは backtrace でなく親切に落とす。
-pub(crate) fn open_ro(db_path: &str) -> Option<Database> {
+pub(crate) fn open_ro(db_path: &str) -> Option<RoDb> {
+    // 鮮度確認で開いたものがあればそれを使う (確認済みなので warn_if_stale も要らない)
+    if let Some((_, db)) = PREOPENED.with(|p| p.borrow_mut().take_if(|(p, _)| p == db_path)) {
+        return Some(RoDb(std::mem::ManuallyDrop::new(db)));
+    }
     match Database::open_readonly(db_path) {
         Ok(db) => {
             warn_if_stale(&db, db_path);
-            Some(db)
+            Some(RoDb(std::mem::ManuallyDrop::new(db)))
         }
         Err(e) => {
             eprintln!("# cannot open the index ({db_path}): {e}");
@@ -214,29 +251,28 @@ pub(crate) fn maybe_auto_update(db_path: &str, auto_root: Option<&Path>) {
     // ここで鮮度は確認 (必要なら更新) される。lock 失敗時も警告は自前で出すので、
     // どの経路でも open_ro 側 warn_if_stale の再 walk は不要。
     STALE_CHECKED.store(true, Ordering::Relaxed);
-    let probed = {
-        let db = match Database::open_readonly(db_path) {
-            Ok(db) => db,
-            // 開けない db も (root が分かるなら) 焼き直す。probe_meta の Err と同じ理屈で、
-            // db は root から一意に導出した派生物なので焼き直して困るものが無い。
-            // ここに来る主役は **enchudb v10 で on-disk format が directory になったこと**:
-            // 旧 binary が残した v9 の 1 ファイル db は open 段階で弾かれる (書込み lock を
-            // 取る前に弾かれるので旧 db は 1 byte も変更されない = 旧 binary で開き直せる)。
-            // 破損・書きかけも同じ扱いで良い。明示 db は他 repo のものを潰しかねないので警告のみ。
-            Err(e) => {
-                match auto_root {
-                    Some(r) => heal_full_reindex(&r.to_string_lossy(), db_path, &format!("cannot open the index ({e})")),
-                    // 黙って返ると「鮮度を確認した上で最新」と区別が付かない (#13)。
-                    None => eprintln!("# ⚠ cannot open the index, so freshness is unchecked ({db_path}: {e}) → results may be stale."),
-                }
-                return;
+    let db = match Database::open_readonly(db_path) {
+        Ok(db) => db,
+        // 開けない db も (root が分かるなら) 焼き直す。probe_meta の Err と同じ理屈で、
+        // db は root から一意に導出した派生物なので焼き直して困るものが無い。
+        // ここに来る主役は **enchudb v10 で on-disk format が directory になったこと**:
+        // 旧 binary が残した v9 の 1 ファイル db は open 段階で弾かれる (書込み lock を
+        // 取る前に弾かれるので旧 db は 1 byte も変更されない = 旧 binary で開き直せる)。
+        // 破損・書きかけも同じ扱いで良い。明示 db は他 repo のものを潰しかねないので警告のみ。
+        Err(e) => {
+            match auto_root {
+                Some(r) => heal_full_reindex(&r.to_string_lossy(), db_path, &format!("cannot open the index ({e})")),
+                // 黙って返ると「鮮度を確認した上で最新」と区別が付かない (#13)。
+                None => eprintln!("# ⚠ cannot open the index, so freshness is unchecked ({db_path}: {e}) → results may be stale."),
             }
-        };
-        probe_meta(&db).map(|m| (m, load_known(&db), scip_stale_files(&db)))
-    }; // ← readonly を閉じてから書込 open する
+            return;
+        }
+    };
+    let probed = probe_meta(&db).map(|m| (m, load_known(&db), scip_stale_files(&db)));
     let ((root, built_at, ver), known, bake_stale) = match probed {
         Ok(v) => v,
         Err(why) => {
+            drop(db); // readonly を閉じてから焼き直す
             match auto_root {
                 Some(r) => heal_full_reindex(&r.to_string_lossy(), db_path, &why),
                 None => eprintln!("# ⚠ {why} → freshness unchecked. Rebuild with `kenning index <repo>`."),
@@ -247,6 +283,7 @@ pub(crate) fn maybe_auto_update(db_path: &str, auto_root: Option<&Path>) {
     if ver != INDEX_VER {
         // 版違い: ファイル無変更でも full 再 index (増分は旧値と新値が混ざる)。open せず直接 heal —
         // update 経路に流すと「増分 update 失敗 (旧 schema?)」の紛らわしい 2 行目が出る。
+        drop(db);
         heal_full_reindex(&root, db_path, &format!("index format is outdated (v{ver} → v{INDEX_VER})"));
         return;
     }
@@ -261,12 +298,14 @@ pub(crate) fn maybe_auto_update(db_path: &str, auto_root: Option<&Path>) {
     // dir ゲート: 既知 dir / file の stat だけで判定し、walk は dir に増減があった時だけ (update 側で回す。
     // 削除だけの変更も walk で拾う)。dir 表の無い旧 index は INDEX_VER 違いで上の heal に落ちている。
     let (why_old, scan) = match known.as_ref().map(|k| fs_gate(k, built_at)) {
-        Some(Gate::Fresh) if young => return,
+        // 新しいまま = 今開いている readonly がそのまま答えに使える。open_ro に渡して 2 回目の open を省く。
+        Some(Gate::Fresh) if young => return stash_ro(db_path, db),
         Some(Gate::Fresh) => ("index is old (mtimes look current; verifying hashes to be safe)".to_string(), UpdateScan::Walk { trust_mtime: false }),
         Some(Gate::Stale(files)) if young => (format!("{} file(s) edited", files.len()), UpdateScan::Stale(files)),
         Some(Gate::Stale(_)) => ("index is old (verifying all hashes to be safe)".to_string(), UpdateScan::Walk { trust_mtime: false }),
         Some(Gate::DirsChanged) | None => ("directories changed".to_string(), UpdateScan::Walk { trust_mtime: young }),
     };
+    drop(db); // readonly を閉じてから書込 open する (更新後の答えは open_ro が開き直して読む)
     match Database::open(db_path) {
         Ok(db) => {
             if !quiet() {

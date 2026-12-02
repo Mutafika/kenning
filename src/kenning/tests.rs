@@ -178,6 +178,38 @@ use super::*;
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 鮮度確認で開いた readonly は「新しいまま」の時だけ open_ro に渡す (同じ db を 2 回開かない)。
+    /// 更新した後は渡さない — 渡すと更新前の像で答える。meta / dir は eid 空間の先頭に置く
+    /// (enchudb の `all()` は O(表の位置) なので、毎クエリ引く小さい表を後ろに置くと遅い)。
+    #[test]
+    fn fresh_check_hands_its_handle_to_open_ro_only_when_nothing_changed() {
+        let (root, db) = indexed_fixture("preopen");
+        {
+            let d = Database::open_readonly(&db).unwrap();
+            let lo = |t: &str| d.engine().table_eid_range(t).unwrap().0;
+            assert!(lo("meta") < lo("file") && lo("dir") < lo("file"), "meta / dir が eid 空間の先頭に無い");
+        }
+        let held = || PREOPENED.with(|p| p.borrow().as_ref().map(|(p, _)| p.clone()));
+        // fixture は index と同じ秒に書かれている (= `>=` で Stale 扱い) ので巻き戻して「何もしていない」にする
+        let k = load_known(&Database::open_readonly(&db).unwrap()).unwrap();
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now_secs() as u64 - 100);
+        k.dirs.iter().chain(k.files.iter()).for_each(|p| std::fs::File::open(p).unwrap().set_modified(t).unwrap());
+
+        maybe_auto_update(&db, Some(&root));
+        assert_eq!(held().as_deref(), Some(db.as_str()), "新しいままなのに open_ro に渡していない");
+        drop(open_ro(&db).unwrap());
+        assert_eq!(held(), None, "open_ro が受け取っていない");
+
+        // 編集 → 更新する → 渡さない。open_ro は開き直して新しい答えを読む
+        std::fs::write(root.join("src/a.rs"), "pub fn alpha() {}\npub fn beta() {}\n").unwrap();
+        maybe_auto_update(&db, Some(&root));
+        assert_eq!(held(), None, "更新した後の db を渡している (更新前の像で答える)");
+        let d = open_ro(&db).unwrap();
+        assert_eq!(d.get_table("sym").unwrap().where_eq("name", "beta").find().unwrap().len(), 1, "更新後の答えになっていない");
+        drop(d);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// enchudb v10 で db が **directory** になったので、旧 binary が残した v9 の 1 ファイル db は
     /// open 段階で弾かれる。root が分かる自動導出 db なら黙って焼き直して復帰すること、隣に
     /// 残った v9 sidecar を回収すること、棚卸しで「壊れている」でなく「旧 format」に見えることを固定。
