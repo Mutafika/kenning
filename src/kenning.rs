@@ -230,6 +230,14 @@ pub(crate) fn ref_of(v: Option<Value>) -> EntityId {
         _ => 0,
     }
 }
+/// call の呼び出し元 sym。item 直下の参照 (`criterion_group!(benches, f)` の `f` など) は caller を
+/// 持たないので None。`ref_of` の 0 を caller として数えると、impact / 候補に「幻の sym」が混ざる。
+pub(crate) fn caller_of(call_t: &Table, c: EntityId) -> Option<EntityId> {
+    match call_t.entity(c).get("caller") {
+        Some(Value::Ref(e)) => Some(e),
+        _ => None,
+    }
+}
 pub(crate) fn kind_name(k: u32) -> &'static str {
     KIND_NAMES.get(k as usize).copied().unwrap_or("?")
 }

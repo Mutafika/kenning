@@ -1007,6 +1007,22 @@ fn trait_impl_methods_are_distinguishable() {
     assert!(inherent.contains("C::dup") && !inherent.contains("A::m"), "inherent 側:\n{inherent}");
 }
 
+/// item 直下の参照 (`criterion_group!(benches, bench_leaf)` の関数名) は呼び出し元の sym を持たない。
+/// impact がそれを caller として数えると、caller 無しの印 (eid 0) が「幻の sym」として 1 つ混ざる
+/// (enchudb の `impact tie` で `?:4294967295` か、表の並び次第で無関係な file の path を付けて出ていた)。
+#[test]
+fn impact_does_not_count_item_level_references_as_a_caller() {
+    let dir = tmp();
+    write_fixture(&dir, "pub fn leaf() {}\n\npub fn bench_leaf() {\n    leaf();\n}\n\ncriterion_group!(benches, bench_leaf);\n");
+    let db = dir.join("k.db");
+    index(&dir, &db);
+    let out = query(&["impact", "leaf"], &db);
+    assert!(out.contains("bench_leaf"), "{out}");
+    assert!(!out.contains("4294967295"), "caller の無い参照が幻の sym として出ている:\n{out}");
+    assert!(out.contains("transitive callers: 1 sym"), "幻の sym を数えている:\n{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 「変えると壊れる範囲」は **見落としの方が危険** なので、`impact` / `tests` は既定で
 /// 値渡し参照 (`map(f)`、名前が一意な時だけ) も辿る。確定 edge だけ見たいときは `--confirmed-only`。
 /// これが無いと、高階関数越しにしか呼ばれない定義の impact が 0 sym と出る

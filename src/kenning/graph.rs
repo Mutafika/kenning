@@ -545,7 +545,7 @@ pub(crate) fn value_ref_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> V
         .unwrap_or_default()
         .into_iter()
         .filter(|&c| matches!(num(call_t.entity(c).get("res")), R_VALUE | R_METHOD))
-        .map(|c| ref_of(call_t.entity(c).get("caller")))
+        .filter_map(|c| caller_of(call_t, c))
         .collect()
 }
 
@@ -590,7 +590,7 @@ pub(crate) fn direct_callers(call_t: &Table, s: EntityId) -> Vec<EntityId> {
         .find()
         .unwrap()
         .into_iter()
-        .map(|c| ref_of(call_t.entity(c).get("caller")))
+        .filter_map(|c| caller_of(call_t, c))
         .collect()
 }
 
@@ -633,7 +633,7 @@ pub(crate) fn cand_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> Vec<En
             }
             !no_self || !is_method_syntax(call_t, c)
         })
-        .map(|c| ref_of(call_t.entity(c).get("caller")))
+        .filter_map(|c| caller_of(call_t, c))
         .collect();
     if !tr.is_empty() {
         for d in sym_t.where_eq("name", name.as_str()).find().unwrap_or_default() {
@@ -974,11 +974,8 @@ pub(crate) fn test_reach(call_t: &Table, sym_t: &Table) -> (HashSet<EntityId>, H
     let mut sure: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
     let mut maybe: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
     for c in call_t.all().find().unwrap_or_default() {
+        let Some(caller) = caller_of(call_t, c) else { continue };
         let ce = call_t.entity(c);
-        let caller = ref_of(ce.get("caller"));
-        if caller == 0 {
-            continue;
-        }
         let name = txt(ce.get("callee"));
         match ce.get("callee_sym") {
             Some(Value::Ref(t)) => {

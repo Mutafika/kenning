@@ -882,7 +882,7 @@ pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &HashMap<EntityI
             .find()
             .unwrap()
             .into_iter()
-            .map(|c| ref_of(call_t.entity(c).get("caller")))
+            .filter_map(|c| caller_of(call_t, c))
             .collect();
         hits.retain(|e| callers.contains(e));
     }
