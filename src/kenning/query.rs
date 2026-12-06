@@ -234,7 +234,21 @@ pub(crate) fn parse_opts(args: &[String]) -> Opts {
     if let Some(w) = bake_failure_warning(&db) {
         eprintln!("{w}");
     }
+    die_quietly_on_broken_pipe();
     Opts { db, limit, pos }
+}
+
+/// 答えを書き始める前に SIGPIPE を既定 (黙って終わる) に戻す。Rust は SIGPIPE を無視するので、
+/// `kenning … | head` で読み手が先に閉じると println! が `failed printing to stdout: Broken pipe` で
+/// panic し exit 101 になっていた (grep / rg は黙って終わる)。呼ぶのは db を書く段 (自動 index /
+/// update) を終えた後だけ — そこで殺されても書きかけは残らない。index / update / bake / cache は
+/// parse_opts を通らないので無視のまま (書いている最中に殺されない)。
+pub(crate) fn die_quietly_on_broken_pipe() {
+    #[cfg(unix)]
+    // SAFETY: 既定の処理に戻すだけ (handler は登録しない)。この時点で他の thread は SIGPIPE に関与しない
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
 }
 
 /// index が古ければ増分 update してから返る。lock が取れなければ古いまま警告 (安全側)。

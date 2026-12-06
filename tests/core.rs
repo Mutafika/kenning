@@ -473,6 +473,30 @@ fn read_markdown_section_by_heading_and_outline_lists_headings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `kenning … | head` で読み手が先に閉じても panic しない (前は exit 101 + `failed printing to stdout:
+/// Broken pipe`)。grep / rg と同じく SIGPIPE で黙って終わる。
+#[cfg(unix)]
+#[test]
+fn closed_stdout_ends_quietly_instead_of_panicking() {
+    let dir = tmp();
+    write_fixture(&dir, OTHER_RS);
+    let db = dir.join("k.db");
+    index(&dir, &db);
+    let mut child = kenning()
+        .args(["text", "fn", "--limit", "0", "--db", db.to_str().unwrap()])
+        .env("KENNING_NO_STALE", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // 読み手が先に閉じる (`| head -0` と同じ)
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("Broken pipe") && !err.contains("panicked"), "閉じた stdout で panic した:\n{err}");
+    assert_ne!(out.status.code(), Some(101), "{:?}", out.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `text` の複数語 OR と `-e` 正規表現 (`grep -E "a|b"` の代わり)。
 #[test]
 fn text_supports_or_terms_and_regex() {
