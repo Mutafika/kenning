@@ -473,6 +473,27 @@ fn read_markdown_section_by_heading_and_outline_lists_headings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `text` の所属は hit 行を範囲 [line, end_line] に含む定義。どれにも入らない行 (定義の間のコメント /
+/// item 直下のマクロ) は所属なし — 前は「hit 行以前で最後の定義」の中と出ていた (`thread_local!` の
+/// 中の行や proptest! の中の行が直前の関数の中に見えた)。
+#[test]
+fn text_attributes_a_hit_only_to_a_definition_that_contains_it() {
+    let dir = tmp();
+    write_fixture(
+        &dir,
+        "pub fn before() {\n    let _ = 1; // probe_in_fn\n}\n\n// probe_between\nthread_local! {\n    static PROBE_TL: u8 = const { 0 };\n}\n\npub fn after() {}\n",
+    );
+    let db = dir.join("k.db");
+    index(&dir, &db);
+    let out = query(&["text", "probe_in_fn"], &db);
+    assert!(out.contains("(in before)"), "関数の中の行は関数に属する:\n{out}");
+    for t in ["probe_between", "PROBE_TL"] {
+        let out = query(&["text", t], &db);
+        assert!(out.contains(t) && !out.contains("(in before)"), "{t} の行が直前の関数の中に出ている:\n{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `kenning … | head` で読み手が先に閉じても panic しない (前は exit 101 + `failed printing to stdout:
 /// Broken pipe`)。grep / rg と同じく SIGPIPE で黙って終わる。
 #[cfg(unix)]

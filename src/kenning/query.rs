@@ -1372,11 +1372,14 @@ pub fn cmd_text(args: &[String]) {
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
 
-    // file eid → その file の sym (line 昇順)。enclosing = hit 行以前で最後の定義 (end 無しの近似)。
-    let mut syms_by_file: HashMap<EntityId, Vec<(u32, EntityId)>> = HashMap::new();
+    // file eid → その file の sym (line 昇順、end_line 付き)。enclosing = hit 行を [line, end_line] に含む
+    // 一番内側 (= 含むもののうち最後に始まった) 定義。どれにも入らない行 (item 直下のマクロ `thread_local! {}`
+    // / `impl X {` の行 / 属性) は所属なし — 前は「hit 行以前で最後の定義」の近似で、直前の関数の中と出ていた。
+    // end_line の無い sym (num = u32::MAX) は後ろ全部を含む = 前の近似と同じに倒れる。
+    let mut syms_by_file: HashMap<EntityId, Vec<(u32, u32, EntityId)>> = HashMap::new();
     for s in sym_t.all().find().unwrap() {
         let er = sym_t.entity(s);
-        syms_by_file.entry(ref_of(er.get("file"))).or_default().push((num(er.get("line")), s));
+        syms_by_file.entry(ref_of(er.get("file"))).or_default().push((num(er.get("line")), num(er.get("end_line")), s));
     }
     for v in syms_by_file.values_mut() {
         v.sort();
@@ -1431,8 +1434,8 @@ pub fn cmd_text(args: &[String]) {
             shown += 1;
             let ln = (i + 1) as u32;
             let text = line.trim();
-            // enclosing symbol: 通常は「line <= ln の最後の定義」の中。`///` は次の定義の doc、
-            // `//!` はモジュール doc (どの item のものでもない)。end 無しの近似。
+            // enclosing symbol: hit 行を範囲に含む一番内側の定義。`///` は次の定義の doc、
+            // `//!` はモジュール doc (どの item のものでもない)。
             let is_mod_doc = *lang == LANG_RUST && text.starts_with("//!");
             let is_doc = text.starts_with("///");
             let encl = if *lang != LANG_RUST {
@@ -1442,13 +1445,11 @@ pub fn cmd_text(args: &[String]) {
                 None
             } else {
                 syms.and_then(|v| {
-                    let idx = v.partition_point(|(l, _)| *l <= ln);
+                    let idx = v.partition_point(|(l, _, _)| *l <= ln);
                     if is_doc {
-                        v.get(idx).map(|&(_, e)| (e, "doc of"))
-                    } else if idx > 0 {
-                        Some((v[idx - 1].1, "in"))
+                        v.get(idx).map(|&(_, _, e)| (e, "doc of"))
                     } else {
-                        None
+                        v[..idx].iter().rev().find(|(_, end, _)| *end >= ln).map(|&(_, _, e)| (e, "in"))
                     }
                 })
                 .map(|(e, rel)| (sym_qual(&sym_t, e), rel))
