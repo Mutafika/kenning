@@ -60,6 +60,10 @@ cargo install --git https://github.com/Mutafika/kenning --locked
 動作環境: Rust 1.89 以上。macOS (arm64) と Linux (Ubuntu, arm64) で確認済み、CI も両方で回している。
 Windows は未確認。
 
+ディストリの Rust でも入る — Ubuntu 26.04 なら `sudo apt install cargo`（Rust 1.93）だけで足りる。
+ただし rustup と違って `~/.cargo/bin` を `PATH` に入れないので、
+`export PATH="$HOME/.cargo/bin:$PATH"` を足すか `~/.cargo/bin/kenning` で呼ぶ。
+
 ### AI agent から使う
 
 この repo の短い [CLAUDE.md](CLAUDE.md)（~2 KB）を、作業する Rust repo の agent 向け指示

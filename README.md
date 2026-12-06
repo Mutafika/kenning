@@ -58,6 +58,10 @@ For precise mode (`bake`), also have rust-analyzer available (`rustup component 
 Requirements: Rust 1.89+. Tested on macOS (arm64) and Linux (Ubuntu, arm64), with CI on both;
 Windows is untested.
 
+A distro Rust works too: on Ubuntu 26.04, `sudo apt install cargo` (Rust 1.93) is all you need.
+Unlike rustup it does not put `~/.cargo/bin` on your `PATH` — add it
+(`export PATH="$HOME/.cargo/bin:$PATH"`) or run `~/.cargo/bin/kenning`.
+
 ### Use it from an AI agent
 
 Paste the short [CLAUDE.md](CLAUDE.md) of this repo (~2 KB) into your agent's instructions
