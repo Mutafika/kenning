@@ -494,6 +494,38 @@ fn text_attributes_a_hit_only_to_a_definition_that_contains_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// git repo の中の sinfo project の作業場所 (`<git root>/.sinfo-places/<名前>/<project>/`) で引くと、
+/// 作業場所の中身を返す。前は根を `.git` だけで決めていたので git root の索引を使い、root 側の古い中身を
+/// 返していた (作業場所にしか無い定義は見つからない)。sinfo-stack の session からの報告 (AreYouYNG で再現)。
+#[test]
+fn queries_inside_a_sinfo_place_read_the_place_not_the_git_root() {
+    let home = tmp();
+    let repo = tmp();
+    let place = repo.join(".sinfo-places/p1/proj");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    for (dir, body) in [(repo.join("proj"), "pub fn shared() {} // ROOT_MARK\n"), (place.clone(), "pub fn shared() {} // PLACE_MARK\npub fn place_only() {}\n")] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), CARGO_TOML).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), body).unwrap();
+    }
+    std::fs::create_dir_all(repo.join("proj/.sinfo")).unwrap();
+    std::fs::write(place.join(".sinfo-place.json"), "{}").unwrap();
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = kenning().args(args).current_dir(cwd).env("HOME", &home).env_remove("KENNING_DB").output().unwrap();
+        assert!(out.status.success(), "{args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let t = run(&place.join("src"), &["text", "MARK"]);
+    assert!(t.contains("PLACE_MARK") && !t.contains("ROOT_MARK"), "作業場所で root 側の中身を返している:\n{t}");
+    assert!(t.contains(".sinfo-places/p1/proj/src/lib.rs"), "{t}");
+    let r = run(&place.join("src"), &["read", "place_only"]);
+    assert!(r.contains(".sinfo-places/p1/proj/src/lib.rs"), "作業場所にしか無い定義が引けない:\n{r}");
+    let t = run(&repo.join("proj"), &["text", "MARK"]);
+    assert!(t.contains("ROOT_MARK") && !t.contains("PLACE_MARK"), "project 側は project の中身:\n{t}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
 /// `kenning … | head` で読み手が先に閉じても panic しない (前は exit 101 + `failed printing to stdout:
 /// Broken pipe`)。grep / rg と同じく SIGPIPE で黙って終わる。
 #[cfg(unix)]

@@ -13,15 +13,22 @@ pub(crate) fn hash_u32(s: &str) -> u32 {
     if h == u32::MAX { h ^ 1 } else { h }
 }
 
-/// repo root を推定: 最寄りの `.git` を持つ祖先、無ければ最上位の `Cargo.toml` を持つ祖先。
-/// どちらも無ければ None (= 誤爆防止で自動 index しない)。儀式ゼロ (P-A) の要。
+/// repo の境界の印。sinfo の作業場所 (`.sinfo-place.json`) / sinfo の project (`.sinfo/`) / git repo (`.git`)。
+/// sinfo の境界を git と同列に見る — git repo の中に sinfo の project があると、作業場所は
+/// `<git root>/.sinfo-places/<名前>/<project>/` にできる。`.git` だけを見ると作業場所の中で引いても
+/// git root の 1 つの索引 (隠し dir の `.sinfo-places` は入らない) を使い、作業場所で直している中身ではなく
+/// root 側の古い中身を返していた (AreYouYNG で再現、sinfo-stack の session からの報告)。
+const ROOT_MARKERS: [&str; 3] = [".sinfo-place.json", ".sinfo", ".git"];
+
+/// repo root を推定: 最寄りの境界 (ROOT_MARKERS のどれか) を持つ祖先、無ければ最上位の `Cargo.toml` を
+/// 持つ祖先。どちらも無ければ None (= 誤爆防止で自動 index しない)。儀式ゼロ (P-A) の要。
 pub(crate) fn repo_root_of(dir: &str) -> Option<std::path::PathBuf> {
     let start = std::fs::canonicalize(dir).ok()?;
     let mut topmost_cargo: Option<std::path::PathBuf> = None;
     let mut cur = Some(start.as_path());
     while let Some(p) = cur {
-        if p.join(".git").exists() {
-            return Some(p.to_path_buf()); // 最寄りの git repo が最優先
+        if ROOT_MARKERS.iter().any(|m| p.join(m).exists()) {
+            return Some(p.to_path_buf()); // 最寄りの境界 (作業場所 / sinfo project / git repo) が最優先
         }
         if p.join("Cargo.toml").exists() {
             topmost_cargo = Some(p.to_path_buf()); // 上へ行くほど上書き = 最上位が残る

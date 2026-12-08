@@ -263,6 +263,26 @@ use super::*;
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// 根は最寄りの境界: sinfo の作業場所 (`.sinfo-place.json`) / sinfo の project (`.sinfo/`) / `.git`。
+    /// git repo の中の sinfo project では作業場所が `<git root>/.sinfo-places/<名前>/<project>/` にでき、
+    /// `.git` だけを見ると作業場所の中で引いても git root の索引 (= root 側の中身) を使っていた。
+    #[test]
+    fn repo_root_stops_at_the_nearest_sinfo_place_project_or_git() {
+        let d = tmp_tree("root-markers");
+        let place = d.join(".sinfo-places/p1/proj");
+        for sub in [".git", "proj/.sinfo", "proj/src", "plain/src"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        std::fs::create_dir_all(place.join("src")).unwrap();
+        std::fs::write(place.join(".sinfo-place.json"), "{}").unwrap();
+        let root = |p: &Path| repo_root_of(&p.to_string_lossy()).unwrap();
+        let canon = |p: PathBuf| std::fs::canonicalize(p).unwrap();
+        assert_eq!(root(&place.join("src")), canon(place.clone()), "作業場所の中は作業場所が根");
+        assert_eq!(root(&d.join("proj/src")), canon(d.join("proj")), "sinfo project の中は project が根");
+        assert_eq!(root(&d.join("plain/src")), canon(d.clone()), "sinfo の外は今まで通り .git が根");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// v10 の db は directory なので、`update <dir> <db>` の振り分けを is_dir だけで決めると
     /// db を repo と誤認する (指定 db が更新されず cache に別 index が生える)。構造で見分けること。
     #[test]
