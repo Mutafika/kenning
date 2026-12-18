@@ -283,6 +283,30 @@ use super::*;
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// `$HOME` は根にしない: `~/.sinfo` (sf 全体の置き場) や `~/.git` (dotfiles) があっても、
+    /// 境界を持たない dir から引いてホーム全体を索引しない。ホームの下の project は今まで通り。
+    #[test]
+    fn repo_root_never_climbs_to_home() {
+        let home = tmp_tree("root-home");
+        for sub in [".sinfo", ".git", "stack/proj/.sinfo", "stack/proj/src", "stack/loose", "stack/crate/src"] {
+            std::fs::create_dir_all(home.join(sub)).unwrap();
+        }
+        std::fs::write(home.join("stack/crate/Cargo.toml"), "[package]\nname = \"c\"\n").unwrap();
+        let canon = |p: PathBuf| std::fs::canonicalize(p).unwrap();
+        let h = canon(home.clone());
+        let root = |p: &Path| repo_root_below_home(&p.to_string_lossy(), Some(&h));
+        assert_eq!(root(&home.join("stack/loose")), None, "ホームの印 (~/.sinfo / ~/.git) を根にしている");
+        assert_eq!(root(&home), None, "ホームそのものから引いても索引しない");
+        assert_eq!(root(&home.join("stack/proj/src")), Some(canon(home.join("stack/proj"))), "ホームの下の project は根になる");
+        assert_eq!(root(&home.join("stack/crate/src")), Some(canon(home.join("stack/crate"))), "印が無くても Cargo.toml は根になる");
+        assert_eq!(
+            repo_root_below_home(&home.join("stack/loose").to_string_lossy(), None),
+            Some(h.clone()),
+            "前提が変わった: HOME が無ければ今まで通り最寄りの印"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// v10 の db は directory なので、`update <dir> <db>` の振り分けを is_dir だけで決めると
     /// db を repo と誤認する (指定 db が更新されず cache に別 index が生える)。構造で見分けること。
     #[test]

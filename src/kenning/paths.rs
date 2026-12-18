@@ -22,11 +22,25 @@ const ROOT_MARKERS: [&str; 3] = [".sinfo-place.json", ".sinfo", ".git"];
 
 /// repo root を推定: 最寄りの境界 (ROOT_MARKERS のどれか) を持つ祖先、無ければ最上位の `Cargo.toml` を
 /// 持つ祖先。どちらも無ければ None (= 誤爆防止で自動 index しない)。儀式ゼロ (P-A) の要。
+/// `$HOME` は根にしない (→ [`repo_root_below_home`])。
 pub(crate) fn repo_root_of(dir: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok().and_then(|h| std::fs::canonicalize(h).ok());
+    repo_root_below_home(dir, home.as_deref())
+}
+
+/// [`repo_root_of`] の本体。たどって `home` に着いたら、印があってもそこで止める。
+/// `~/.sinfo` は sf 全体の置き場 (identity・鍵) で project ではないが、名前は project の `.sinfo/` と同じ。
+/// 境界を持たない dir (sinfo project を束ねる dir など) から引くとホーム全体を索引していた
+/// (2026-12-10、2,524 秒・1.3G)。
+/// ホーム全体を索引したい場面は無く、dotfiles の `~/.git` にも同じく効く。
+pub(crate) fn repo_root_below_home(dir: &str, home: Option<&Path>) -> Option<std::path::PathBuf> {
     let start = std::fs::canonicalize(dir).ok()?;
     let mut topmost_cargo: Option<std::path::PathBuf> = None;
     let mut cur = Some(start.as_path());
     while let Some(p) = cur {
+        if home == Some(p) {
+            break;
+        }
         if ROOT_MARKERS.iter().any(|m| p.join(m).exists()) {
             return Some(p.to_path_buf()); // 最寄りの境界 (作業場所 / sinfo project / git repo) が最優先
         }

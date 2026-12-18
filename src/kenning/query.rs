@@ -200,7 +200,7 @@ pub(crate) fn parse_opts(args: &[String]) -> Opts {
         Some(d) => (d, None),
         None => {
             let Some(root) = repo_root_of(".") else {
-                eprintln!("# repo root not found (no .git / Cargo.toml above cwd).");
+                eprintln!("# repo root not found (no .git / .sinfo / Cargo.toml between cwd and $HOME; $HOME itself is never a root).");
                 eprintln!("# run inside a repo, or pass --db <path> / env KENNING_DB.");
                 std::process::exit(2);
             };
