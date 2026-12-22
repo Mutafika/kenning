@@ -1,0 +1,63 @@
+name: speed
+
+# kenning と rg の速さを規模の違う repo で測る (bench/speed.py)。1 job で順に走らせる = 同じ機械で比べる。
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench-speed]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  KENNING_AUTO_BAKE: "0"
+
+jobs:
+  speed:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, host: "GitHub Actions, Linux x86_64" }
+          - { os: macos-latest, host: "GitHub Actions, macOS arm64" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      KENNING_BENCH_HOST: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --path . --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: ripgrep
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: corpora
+        run: |
+          mkdir -p ~/speed && cd ~/speed
+          get() { git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$2" "https://github.com/$3" "$1"; }
+          get ripgrep 15.2.0 BurntSushi/ripgrep &
+          get tokio tokio-1.43.0 tokio-rs/tokio &
+          get rust-analyzer 2024-12-23 rust-lang/rust-analyzer &
+          get bevy v0.15.0 bevyengine/bevy &
+          get rust 1.83.0 rust-lang/rust &
+          get excalidraw v0.18.0 excalidraw/excalidraw &
+          get vscode 1.96.0 microsoft/vscode &
+          wait; ls
+      - name: measure
+        run: |
+          python3 bench/speed.py ripgrep=~/speed/ripgrep:rust tokio=~/speed/tokio:rust rust-analyzer=~/speed/rust-analyzer:rust \
+            bevy=~/speed/bevy:rust rust=~/speed/rust:rust excalidraw=~/speed/excalidraw:ts vscode=~/speed/vscode:ts \
+            --json speed.json > SPEED.md
+          cat SPEED.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speed-${{ matrix.os }}
+          path: |
+            SPEED.md
+            speed.json
