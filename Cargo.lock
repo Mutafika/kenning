@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "kenning"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "enchudb",
  "enchudb-oplog",
