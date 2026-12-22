@@ -124,7 +124,8 @@ def measure(name, root, lang):
     r["cold"] = {k: med(v) for k, v in cold.items()}
 
     # 4. 1 file 編集した直後の 1 問
-    target = os.path.join(root, sorted(f for f in files if os.path.isfile(f) and f.endswith(EXT[lang]))[len(files) // 2])
+    editable = sorted(f for f in files if os.path.isfile(f) and f.endswith(EXT[lang]))
+    target = os.path.join(root, editable[len(editable) // 2])
     original, edits = open(target, "rb").read(), []
     try:
         for i in range(EDIT_REPS):
