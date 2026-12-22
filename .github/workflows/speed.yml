@@ -3,8 +3,6 @@ name: speed
 # kenning と rg の速さを規模の違う repo で測る (bench/speed.py)。1 job で順に走らせる = 同じ機械で比べる。
 on:
   workflow_dispatch:
-  push:
-    branches: [bench-speed]
 
 permissions:
   contents: read
