@@ -58,7 +58,7 @@ pub fn cmd_across(args: &[String]) {
         if let Some(c) = cont {
             defs.retain(|&e| txt(sym_t.entity(e).get("container")) == c);
         }
-        let name_calls = call_t.where_eq("callee", bare).count().unwrap_or(0);
+        let name_calls = call_t.where_eq("callee", bare).find().unwrap_or_default().into_iter().filter(|&c| active_call(&call_t, c)).count();
         if defs.is_empty() && name_calls == 0 {
             return (out, syms, true);
         }
@@ -447,10 +447,12 @@ pub(crate) fn defs_of(sym_t: &Table, name: &str, container: Option<&str>) -> Vec
 /// root = pub / #[test] / trait 実装 / `main` / no_mangle 等の外向き属性 / item 直下マクロからの参照。
 pub(crate) fn dead_by_elimination(call_t: &Table, sym_t: &Table) -> HashSet<EntityId> {
     // 名前 → その名前を持つ全定義 (未解決の呼び出しは「その名前の定義すべてへの流入」として数える)。
-    let mut by_name: HashMap<String, Vec<EntityId>> = HashMap::new();
+    let mut by_name: HashMap<(u32, String), Vec<EntityId>> = HashMap::new();
     let all_syms = sym_t.all().find().unwrap_or_default();
+    let (other_syms, other_calls) = (non_rust_rows(sym_t), non_rust_rows(call_t));
+    let sym_lang = |e: EntityId| other_syms.get(&e).copied().unwrap_or(LANG_RUST);
     for &e in &all_syms {
-        by_name.entry(txt(sym_t.entity(e).get("name"))).or_default().push(e);
+        by_name.entry((sym_lang(e), txt(sym_t.entity(e).get("name")))).or_default().push(e);
     }
     let no_self: HashSet<EntityId> = all_syms.iter().copied().filter(|&e| takes_no_self(sym_t, e)).collect();
     // call 表を 1 パスして「誰から誰へ」を作る (node ごとに query すると repo 規模で効く)。
@@ -463,11 +465,15 @@ pub(crate) fn dead_by_elimination(call_t: &Table, sym_t: &Table) -> HashSet<Enti
             Some(Value::Ref(f)) => Some(f),
             _ => None,
         };
-        match er.get("callee_sym") {
+        // 値参照の行き先と保留は TS / Swift だけ。
+        let target = er.get("callee_sym");
+        let lang = other_calls.get(&c).copied().unwrap_or(LANG_RUST);
+        if lang != LANG_RUST && !active_call(call_t, c) { continue; }
+        match target.or_else(|| if lang == LANG_RUST { None } else { er.get("value_sym") }) {
             Some(Value::Ref(t)) => inbound.entry(t).or_default().push(from),
             _ => {
                 let method = is_method_syntax(call_t, c);
-                for &t in by_name.get(&txt(er.get("callee"))).map(|v| v.as_slice()).unwrap_or(&[]) {
+                for &t in by_name.get(&(lang, txt(er.get("callee")))).map(|v| v.as_slice()).unwrap_or(&[]) {
                     if !(method && no_self.contains(&t)) {
                         inbound.entry(t).or_default().push(from);
                     }
@@ -484,14 +490,16 @@ pub(crate) fn dead_by_elimination(call_t: &Table, sym_t: &Table) -> HashSet<Enti
         .filter(|&e| {
             let er = sym_t.entity(e);
             txt(er.get("attrs")).contains("cfg(")
-                && by_name.get(&txt(er.get("name"))).is_some_and(|v| v.len() > 1)
+                && by_name.get(&(sym_lang(e), txt(er.get("name")))).is_some_and(|v| v.len() > 1)
         })
         .collect();
+    // root かどうかは周回で変わらないので先に 1 度だけ決める。
+    let suspects: Vec<EntityId> = all_syms.iter().copied().filter(|e| !cfg_twin.contains(e) && !is_live_root(sym_t, *e)).collect();
     let mut dead: HashSet<EntityId> = HashSet::new();
     loop {
         let mut newly = Vec::new();
-        for &e in &all_syms {
-            if dead.contains(&e) || cfg_twin.contains(&e) || is_live_root(sym_t, e) {
+        for &e in &suspects {
+            if dead.contains(&e) {
                 continue;
             }
             let alive_in = inbound
@@ -517,7 +525,7 @@ pub(crate) fn dead_by_elimination(call_t: &Table, sym_t: &Table) -> HashSet<Enti
 pub(crate) fn is_live_root(sym_t: &Table, e: EntityId) -> bool {
     let er = sym_t.entity(e);
     let kind = num(er.get("kind"));
-    if kind != K_FN && kind != K_METHOD {
+    if (kind != K_FN && kind != K_METHOD) || num(er.get("lang")) != LANG_RUST {
         return true; // 型 / 定数は「呼ばれる」物ではない。call graph からは死活を判定できないので触らない
     }
     if num(er.get("vis")) == V_PUB || num(er.get("is_test")) == 1 || num(er.get("trait_impl")) == 1 {
@@ -535,8 +543,11 @@ pub(crate) fn is_live_root(sym_t: &Table, e: EntityId) -> bool {
 /// 名前が一意な定義を指す時だけ辿る — 同名が複数あると誰への参照か決まらないため。
 /// これが無いと「変えると壊れる範囲」に穴が空く (`sig_text` の impact が 0 sym と出ていた。実際は 45)。
 pub(crate) fn value_ref_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> Vec<EntityId> {
+    if num(sym_t.entity(s).get("lang")) != LANG_RUST { return Vec::new(); }
     let name = txt(sym_t.entity(s).get("name"));
-    if name.is_empty() || sym_t.where_eq("name", name.as_str()).count().unwrap_or(0) != 1 {
+    let same = sym_t.where_eq("name", name.as_str()).find().unwrap_or_default();
+    let unique = same.len() == 1 || same.into_iter().filter(|&e| num(sym_t.entity(e).get("lang")) == LANG_RUST).count() == 1;
+    if name.is_empty() || !unique {
         return Vec::new();
     }
     call_t
@@ -544,7 +555,7 @@ pub(crate) fn value_ref_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> V
         .find()
         .unwrap_or_default()
         .into_iter()
-        .filter(|&c| matches!(num(call_t.entity(c).get("res")), R_VALUE | R_METHOD))
+        .filter(|&c| matches!(num(call_t.entity(c).get("res")), R_VALUE | R_METHOD) && num(call_t.entity(c).get("lang")) == LANG_RUST)
         .filter_map(|c| caller_of(call_t, c))
         .collect()
 }
@@ -594,6 +605,17 @@ pub(crate) fn direct_callers(call_t: &Table, s: EntityId) -> Vec<EntityId> {
         .collect()
 }
 
+/// Rust 以外の行 → 言語。全行を舐める集計で 1 行ずつ lang を読むと Rust だけの repo が 2〜3 割遅くなるので、
+/// 少ない側を索引から先に引いておく (Rust だけなら空)。
+fn non_rust_rows(t: &Table) -> HashMap<EntityId, u32> {
+    [LANG_TS, LANG_SWIFT].iter().flat_map(|&l| t.where_eq("lang", l).find().unwrap().into_iter().map(move |e| (e, l))).collect()
+}
+
+/// `s` を行き先とする記録すべて (呼び出し + 値参照)。呼び名が定義名と違う TS の import も含む。
+pub(crate) fn calls_targeting(call_t: &Table, s: EntityId) -> Vec<EntityId> {
+    ["callee_sym", "value_sym"].iter().flat_map(|col| call_t.where_eq(col, Value::Ref(s)).find().unwrap()).collect()
+}
+
 /// 候補経由で辿る時、候補 edge を何本まで重ねるか。1 本ごとに「名前一致だけ」の推測が 1 回入るので、
 /// 重ねるほど見当違いが混ざる。tokio `tests Sleep::reset` で実行時の正解 35 本は全部 1 本以内
 /// (1 本 = 候補 39 件、2 本 = 491 件でほぼ全部ノイズ)。
@@ -618,6 +640,8 @@ pub(crate) fn cand_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> Vec<En
         return Vec::new(); // `x.drop()` は書けない (E0040)。`drop(x)` は std::mem::drop
     }
     let no_self = takes_no_self(sym_t, s);
+    // lang は索引で絞らない: 言語 1 つの行は表のほぼ全部で、積を取る方が callee の数行を見るより桁違いに重い。
+    let lang = num(er.get("lang"));
     let mut out: Vec<EntityId> = call_t
         .where_eq("callee", name.as_str())
         .find()
@@ -626,19 +650,32 @@ pub(crate) fn cand_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> Vec<En
         .filter(|&c| {
             let ce = call_t.entity(c);
             if matches!(ce.get("callee_sym"), Some(Value::Ref(_))) {
-                return false; // 確定済み
+                return false;
+            }
+            if lang != LANG_RUST {
+                if num(ce.get("res")) == R_PENDING_VALUE {
+                    return false;
+                }
+                if let Some(Value::Ref(target)) = ce.get("value_sym") {
+                    return target == s; // 同名の別定義には伝播させない
+                }
             }
             if num(ce.get("res")) == R_EXTERNAL && tr.is_empty() {
                 return false; // 外部に落ちた呼び出しが候補になるのは trait 実装だけ
             }
-            !no_self || !is_method_syntax(call_t, c)
+            (!no_self || !is_method_syntax(call_t, c)) && num(ce.get("lang")) == lang
         })
         .filter_map(|c| caller_of(call_t, c))
         .collect();
+    if num(er.get("lang")) == LANG_TS {
+        out.extend(call_t.where_eq("value_sym", Value::Ref(s)).find().unwrap().into_iter().filter_map(|c| caller_of(call_t, c)));
+        out.sort_unstable();
+        out.dedup();
+    }
     if !tr.is_empty() {
         for d in sym_t.where_eq("name", name.as_str()).find().unwrap_or_default() {
             let de = sym_t.entity(d);
-            if d != s && txt(de.get("container")) == tr && txt(de.get("impl_trait")).is_empty() {
+            if d != s && num(de.get("lang")) == LANG_RUST && txt(de.get("container")) == tr && txt(de.get("impl_trait")).is_empty() {
                 out.extend(direct_callers(call_t, d));
             }
         }
@@ -784,7 +821,7 @@ pub(crate) fn run_impact(db_path: &str, name: &str, narrow: &Narrow, limit: usiz
     let (cand, wide) = if follow_value { cand_only(&call_t, &sym_t, &defs, &by_depth) } else { Default::default() };
     let cand: Vec<EntityId> = cand.into_iter().map(|(e, _)| e).collect();
     if !cand.is_empty() {
-        println!("  via candidates ({} sym = reached through up to {CAND_HOPS_MAX} name-match-only edges. Needs a look):", cand.len());
+        println!("  via candidates ({} sym = reached through up to {CAND_HOPS_MAX} candidate edges, including callbacks. Needs a look):", cand.len());
         print_sym_layer(&sym_t, &paths, &cand, limit, "    ");
     }
     let via = match (follow_value, via_value) {
@@ -811,66 +848,47 @@ pub(crate) fn cand_only(call_t: &Table, sym_t: &Table, defs: &[EntityId], layers
 /// 「これを変えたらどのテストを回すか」を 1 コマンドで。
 pub fn cmd_tests(args: &[String]) {
     let follow_value = !args.iter().any(|a| a == "--confirmed-only");
-    let rest: Vec<String> = args.iter().filter(|a| *a != "--confirmed-only").cloned().collect();
+    let mut rest: Vec<String> = args.iter().filter(|a| *a != "--confirmed-only").cloned().collect();
+    let since = take_option(&mut rest, "--since");
     let o = parse_opts(&rest);
-    let Some(name) = o.pos.first() else {
-        eprintln!("usage: kenning tests <name> [container] [crate:X] [path:S] [--confirmed-only] [--db P] [--limit N]");
-        return;
-    };
-    run_tests(&o.db, name, &Narrow::parse(&o.pos[1..]), o.limit, follow_value);
-}
-
-/// `cargo test -- <filter...>` のヒントに載せる最大テスト数 (多すぎたら cargo test 全部が早い)。
-pub(crate) const TESTS_HINT_MAX: usize = 8;
-
-pub(crate) fn run_tests(db_path: &str, name: &str, narrow: &Narrow, limit: usize, follow_value: bool) {
-    let Some(db) = open_ro(db_path) else { return };
+    if since.is_some() != o.pos.is_empty() {
+        eprintln!("usage: kenning tests (<name> [container] [crate:X] [path:S] | --since <git ref>) [--confirmed-only] [--db P] [--limit N]");
+        std::process::exit(2);
+    }
+    let Some(db) = open_ro(&o.db) else { std::process::exit(2) };
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
     let call_t = db.get_table("call").unwrap();
     let paths = file_paths(&file_t);
-
-    let defs = narrow.defs(&sym_t, &paths, name);
-    if defs.is_empty() {
-        println!("# \"{name}\" is not defined in the index{}.", narrow.describe());
-        suggest_similar(&sym_t, &paths, name);
-        return;
-    }
-    for &def in &defs {
-        println!("{}", fmt_sym(&sym_t, &paths, def));
-    }
-    // BFS 全層から is_test=1 だけ拾う (depth = 起点からの呼び出し距離)。
-    let mut tests: Vec<(u32, EntityId)> = Vec::new();
-    let (layers, via_value) = caller_bfs(&call_t, &sym_t, &defs, follow_value);
-    for (i, layer) in layers.iter().enumerate() {
-        for &e in layer {
-            if num(sym_t.entity(e).get("is_test")) == 1 {
-                tests.push((i as u32 + 1, e));
-            }
+    let limit = o.limit;
+    let (defs, name) = if let Some(gitref) = &since {
+        let defs = changed_tests::changed_functions(&db, gitref).unwrap_or_else(|err| {
+            eprintln!("# {err}");
+            std::process::exit(2);
+        });
+        if defs.is_empty() { return; }
+        (defs, "changed functions/methods")
+    } else {
+        let name = &o.pos[0];
+        let narrow = Narrow::parse(&o.pos[1..]);
+        let defs = narrow.defs(&sym_t, &paths, name);
+        if defs.is_empty() {
+            println!("# \"{name}\" is not defined in the index{}.", narrow.describe());
+            suggest_similar(&sym_t, &paths, name);
+            return;
         }
-    }
-    // 候補経由 = 確定では届かず、名前一致どまりの edge を通って届くテスト (trait 経由・受け手の型が
-    // 分からない method 呼び)。確定だけを答えにすると agent がその穴を grep で埋めに行くので、同じ出力に並べる。
-    let (cand, wide) = if follow_value { cand_only(&call_t, &sym_t, &defs, &layers) } else { Default::default() };
-    let mut cand: Vec<(u32, EntityId)> =
-        cand.into_iter().filter(|&(e, _)| num(sym_t.entity(e).get("is_test")) == 1).map(|(e, h)| (h, e)).collect();
-    let by_pos = |&(d, e): &(u32, EntityId)| {
-        let er = sym_t.entity(e);
-        (d, paths.get(&ref_of(er.get("file"))).cloned().unwrap_or_default(), num(er.get("line")))
+        for &def in &defs {
+            println!("{}", fmt_sym(&sym_t, &paths, def));
+        }
+        (defs, name.as_str())
     };
-    tests.sort_by_key(by_pos);
-    cand.sort_by_key(by_pos);
-    let rows: Vec<(String, EntityId)> =
-        tests.iter().map(|&(d, e)| (format!("d{d}"), e)).chain(cand.iter().map(|&(h, e)| (format!("c{h}"), e))).collect();
-    for (tag, e) in rows.iter().take(limit) {
-        println!("  [{tag}] {}", fmt_sym(&sym_t, &paths, *e));
-    }
-    if rows.len() > limit {
-        println!("  {}", omitted(rows.len(), limit));
-    }
+    let selected = select_tests(&call_t, &sym_t, &paths, &defs, follow_value, since.is_some());
+    selected.print_rows(&sym_t, &paths, limit);
+    let TestSelection { rows, direct_count, via_value, wide } = selected;
     if rows.is_empty() {
         let how = if follow_value { "confirmed edges + pass-by-value refs + candidate edges" } else { "confirmed edges only. Drop `--confirmed-only` for candidate edges" };
         println!("# no tests reach {name} ({how})");
+        print_outside_tests(&call_t, &sym_t, &defs);
         print_wide(&sym_t, &wide);
         return;
     }
@@ -879,24 +897,93 @@ pub(crate) fn run_tests(db_path: &str, name: &str, narrow: &Narrow, limit: usize
         (true, 0) => "confirmed edges only".to_string(),
         (true, n) => format!("paths include {n} sym via pass-by-value refs. Confirmed only: `--confirmed-only`"),
     };
-    println!("# tests that reach {name}: [dN] {} confirmed ({how})", tests.len());
+    println!("# tests that reach {name}: [dN] {} confirmed ({how})", direct_count);
     if rows.len() > limit {
         println!("# ⚠ the list above is cut at {limit} — for a complete answer, `--limit 0` shows all {}", rows.len());
     }
     if follow_value {
         println!(
-            "# [cN] {} via candidates = reached through N name-match-only edges (via a trait / unknown receiver type). The tests that reach it = all of [d] and [c] (that is everything statically reachable; dropping [c] misses tests that go through a trait)",
-            cand.len()
+            "# [cN] {} via candidates = reached through N candidate edges (possible callback, trait dispatch or unknown receiver). Check both [d] and [c] when choosing tests.",
+            rows.len() - direct_count
         );
         print_wide(&sym_t, &wide);
     }
+    print_outside_tests(&call_t, &sym_t, &defs);
     // そのまま貼れる実行ヒント (libtest は複数 filter を OR で受ける)。
     let names: Vec<String> = rows.iter().map(|(_, e)| txt(sym_t.entity(*e).get("name"))).collect::<HashSet<_>>().into_iter().collect();
+    if rows.iter().any(|(_, e)| num(sym_t.entity(*e).get("lang")) != LANG_RUST) { return; }
     if names.len() <= TESTS_HINT_MAX {
         let mut ns = names;
         ns.sort();
         println!("# run: cargo test -- {}", ns.join(" "));
+    } else if since.is_some() {
+        println!("# run: cargo test");
     }
+}
+
+/// `cargo test -- <filter...>` のヒントに載せる最大テスト数。
+pub(crate) const TESTS_HINT_MAX: usize = 8;
+
+/// `beforeEach` や `describe` 直下の呼び出しは、どのテストの物とも言えない。黙って落とさず件数で言う。
+fn print_outside_tests(call_t: &Table, sym_t: &Table, defs: &[EntityId]) {
+    let ts = defs.iter().filter(|&&d| num(sym_t.entity(d).get("lang")) == LANG_TS);
+    let n = ts.flat_map(|&d| calls_targeting(call_t, d)).filter(|&c| caller_of(call_t, c).is_none()).count();
+    if n > 0 {
+        println!("# {n} calls/refs sit outside any function or test (beforeEach / describe body / module level) and are not counted above. Positions: `kenning callers`");
+    }
+}
+
+struct TestSelection {
+    rows: Vec<(String, EntityId)>,
+    direct_count: usize,
+    via_value: usize,
+    wide: Vec<(EntityId, usize)>,
+}
+
+impl TestSelection {
+    fn print_rows(&self, sym_t: &Table, paths: &HashMap<EntityId, String>, limit: usize) {
+        for (tag, e) in self.rows.iter().take(limit) {
+            println!("  [{tag}] {}", fmt_sym(sym_t, paths, *e));
+        }
+        if self.rows.len() > limit {
+            println!("  {}", omitted(self.rows.len(), limit));
+        }
+    }
+}
+
+fn select_tests(call_t: &Table, sym_t: &Table, paths: &HashMap<EntityId, String>, defs: &[EntityId], follow_value: bool, changed: bool) -> TestSelection {
+    // BFS 全層から is_test=1 だけ拾う (depth = 起点からの呼び出し距離)。
+    let is_test = |e| {
+        let sym = sym_t.entity(e);
+        // is_test は cfg(test) の helper も含む。差分から実行する時は #[test] / #[…::test] に絞る。
+        num(sym.get("is_test")) == 1 && (!changed || txt(sym.get("attrs")).split_whitespace()
+            .any(|attr| attr.split('(').next().unwrap_or("").rsplit("::").next() == Some("test")))
+    };
+    let mut tests: Vec<(u32, EntityId)> = Vec::new();
+    let (layers, via_value) = caller_bfs(call_t, sym_t, defs, follow_value);
+    // 差分では編集したテスト自身も距離 0。起点は BFS の結果には含まれない。
+    let roots = if changed { defs } else { &[] };
+    for (i, layer) in std::iter::once(roots).chain(layers.iter().map(Vec::as_slice)).enumerate() {
+        for &e in layer {
+            if is_test(e) {
+                tests.push((i as u32, e));
+            }
+        }
+    }
+    // 候補経由 = 確定では届かず、名前一致どまりの edge を通って届くテスト (trait 経由・受け手の型が
+    // 分からない method 呼び)。確定だけを答えにすると agent がその穴を grep で埋めに行くので、同じ出力に並べる。
+    let (cand, wide) = if follow_value { cand_only(call_t, sym_t, defs, &layers) } else { Default::default() };
+    let mut cand: Vec<(u32, EntityId)> =
+        cand.into_iter().filter(|&(e, _)| is_test(e)).map(|(e, h)| (h, e)).collect();
+    let by_pos = |&(d, e): &(u32, EntityId)| {
+        let er = sym_t.entity(e);
+        (d, paths.get(&ref_of(er.get("file"))).cloned().unwrap_or_default(), num(er.get("line")), e)
+    };
+    tests.sort_by_key(by_pos);
+    cand.sort_by_key(by_pos);
+    let rows: Vec<(String, EntityId)> =
+        tests.iter().map(|&(d, e)| (format!("d{d}"), e)).chain(cand.iter().map(|&(h, e)| (format!("c{h}"), e))).collect();
+    TestSelection { rows, direct_count: tests.len(), via_value, wide }
 }
 
 /// `uncovered [facet...]` — どのテストからも静的に届かない fn / method (#8、`tests` の裏返し)。
@@ -944,11 +1031,12 @@ pub fn cmd_uncovered(args: &[String]) {
 /// (`[external]` は trait 実装だけへ。`Drop::drop` は名前で呼べないので除く)、trait の宣言に確定した呼び出しは
 /// その trait の実装へ。
 pub(crate) fn test_reach(call_t: &Table, sym_t: &Table) -> (HashSet<EntityId>, HashSet<EntityId>) {
-    let mut by_name: HashMap<String, Vec<EntityId>> = HashMap::new();
+    let mut by_name: HashMap<(u32, String), Vec<EntityId>> = HashMap::new();
     let mut impls_of: HashMap<(String, String), Vec<EntityId>> = HashMap::new(); // (trait, method) → 実装
     let mut is_trait_impl: HashSet<EntityId> = HashSet::new();
     let mut no_self: HashSet<EntityId> = HashSet::new();
     let mut tests: Vec<EntityId> = Vec::new();
+    let (other_syms, other_calls) = (non_rust_rows(sym_t), non_rust_rows(call_t));
     for e in sym_t.all().find().unwrap_or_default() {
         let er = sym_t.entity(e);
         if num(er.get("is_test")) == 1 {
@@ -969,19 +1057,28 @@ pub(crate) fn test_reach(call_t: &Table, sym_t: &Table) -> (HashSet<EntityId>, H
             is_trait_impl.insert(e);
             impls_of.entry((tr, name.clone())).or_default().push(e);
         }
-        by_name.entry(name).or_default().push(e);
+        by_name.entry((other_syms.get(&e).copied().unwrap_or(LANG_RUST), name)).or_default().push(e);
     }
     let mut sure: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
     let mut maybe: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
     for c in call_t.all().find().unwrap_or_default() {
         let Some(caller) = caller_of(call_t, c) else { continue };
         let ce = call_t.entity(c);
+        let target = ce.get("callee_sym");
+        let lang = other_calls.get(&c).copied().unwrap_or(LANG_RUST);
+        if lang != LANG_RUST {
+            if num(ce.get("res")) == R_PENDING_VALUE { continue; }
+            if let Some(Value::Ref(t)) = ce.get("value_sym") {
+                maybe.entry(caller).or_default().push(t);
+                continue;
+            }
+        }
         let name = txt(ce.get("callee"));
-        match ce.get("callee_sym") {
+        match target {
             Some(Value::Ref(t)) => {
                 sure.entry(caller).or_default().push(t);
                 let te = sym_t.entity(t);
-                if txt(te.get("impl_trait")).is_empty()
+                if lang == LANG_RUST && txt(te.get("impl_trait")).is_empty()
                     && let Some(v) = impls_of.get(&(txt(te.get("container")), name))
                 {
                     maybe.entry(caller).or_default().extend(v); // trait の宣言に確定 → 動的 dispatch の行き先
@@ -990,7 +1087,7 @@ pub(crate) fn test_reach(call_t: &Table, sym_t: &Table) -> (HashSet<EntityId>, H
             _ => {
                 let ext = num(ce.get("res")) == R_EXTERNAL;
                 let method = is_method_syntax(call_t, c);
-                if let Some(v) = by_name.get(&name) {
+                if let Some(v) = by_name.get(&(lang, name)) {
                     maybe
                         .entry(caller)
                         .or_default()
@@ -1130,4 +1227,53 @@ pub(crate) fn sym_qual(sym_t: &Table, eid: EntityId) -> String {
     let ct = txt(er.get("container"));
     let nm = txt(er.get("name"));
     if ct.is_empty() { nm } else { format!("{ct}::{nm}") }
+}
+
+/// 最初の一手用。定義を一意にしてから同じ db で前後 1 段と関連テストを引く。
+pub fn cmd_context(args: &[String]) {
+    let o = parse_opts_with_limit(args, 5);
+    let Some(name) = o.pos.first() else {
+        eprintln!("usage: kenning context <name> [container] [crate:X] [path:S] [--limit N] [--db P]");
+        std::process::exit(2);
+    };
+    let Some(db) = open_ro(&o.db) else { std::process::exit(2) };
+    let sym_t = db.get_table("sym").unwrap();
+    let call_t = db.get_table("call").unwrap();
+    let paths = file_paths(&db.get_table("file").unwrap());
+    let narrow = Narrow::parse(&o.pos[1..]);
+    let defs = narrow.defs(&sym_t, &paths, name);
+    if defs.is_empty() {
+        println!("# \"{name}\" is not defined in the index{}.", narrow.describe());
+        suggest_similar(&sym_t, &paths, name);
+        return;
+    }
+    if defs.len() > 1 {
+        println!("# \"{name}\" has {} same-named definitions. Narrow with a container (`-` = free fn), crate:X or path:S.", defs.len());
+        print_syms(&sym_t, &paths, &defs, o.limit, true);
+        return;
+    }
+    print_syms(&sym_t, &paths, &defs, o.limit, true);
+    let d = defs[0];
+    if num(sym_t.entity(d).get("lang")) != LANG_RUST {
+        println!("# syntax-based, no compiler type information");
+    }
+    // 複数の呼び出し箇所は 1 定義にまとめる。位置は各シンボルの定義行。
+    let group = |label: &str, syms: &HashSet<EntityId>| {
+        println!("# {label}: {}", syms.len());
+        print_sym_layer(&sym_t, &paths, &syms.iter().copied().collect::<Vec<_>>(), o.limit, "  ");
+    };
+    let callers: HashSet<_> = direct_callers(&call_t, d).into_iter().collect();
+    group("confirmed callers", &callers);
+    let candidates: HashSet<_> = cand_callers(&call_t, &sym_t, d).into_iter().filter(|e| !callers.contains(e)).collect();
+    if !candidates.is_empty() {
+        group("candidate callers", &candidates);
+    }
+    let CalleeCounts { resolved: callees, external, values } = callee_counts(&call_t, &sym_t, d);
+    group("confirmed callees", &callees.into_keys().collect());
+    print_values(&values, o.limit);
+    print_external(&external, o.limit);
+    let tests = select_tests(&call_t, &sym_t, &paths, &defs, true, false);
+    println!("# tests: {} [d] + {} [c] via candidates", tests.direct_count, tests.rows.len() - tests.direct_count);
+    tests.print_rows(&sym_t, &paths, o.limit);
+    print_wide(&sym_t, &tests.wide);
 }

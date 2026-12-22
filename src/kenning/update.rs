@@ -90,6 +90,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
     let call_t = db.get_table("call").unwrap();
     let impl_t = db.get_table("impl"); // 旧 index には無い (Option)
     let field_t = db.get_table("field");
+    let export_t = db.get_table("export").unwrap();
     let t = Instant::now();
     // 走査**開始**時刻を焼く (完了時刻ではない)。理由は run_index_inner の started_at と同じ — この
     // update 中に編集されたファイルを、次のクエリの mtime 判定で必ず拾い直せるようにする (#13)。
@@ -213,16 +214,25 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
 
     // 4. 変更/削除ファイルの旧 facts を消去 (影響 symbol 名を集める)。
     let mut affected: HashSet<String> = HashSet::new();
+    let mut affected_other = HashSet::new();
+    let mut config_changed = to_add.iter().any(|(p, _)| languages::is_ts_config(Path::new(p)));
+    let mut removed_ts = HashSet::new();
     for eid in &to_remove {
-        purge_file(&sym_t, &call_t, &file_t, impl_t.as_ref(), field_t.as_ref(), *eid, &mut affected);
+        let f = file_t.entity(*eid);
+        let path = txt(f.get("path"));
+        config_changed |= languages::is_ts_config(Path::new(&path));
+        removed_ts.extend(Some(path).filter(|_| num(f.get("lang")) == LANG_TS));
+        let names = if num(f.get("lang")) == LANG_RUST { &mut affected } else { &mut affected_other };
+        purge_file(&sym_t, &call_t, &file_t, impl_t.as_ref(), field_t.as_ref(), *eid, names);
+        languages::purge_exports(&export_t, *eid, &mut affected_other);
     }
 
     // 5. 追加/変更ファイルを parse して新 sym を挿入 + call-site を持ち越す。
     let mut acc = Acc::default();
     let mut n_skip = 0u64;
     for (p, src) in &to_add {
-        // 非 Rust は syn に食わせない (parse 失敗を skip として数えてしまう) — file 行だけ差し替え。
-        if lang_of(std::path::Path::new(p)) != LANG_RUST {
+        // 定義を持たない形式は file 行だけ差し替える。
+        if !has_symbols(lang_of(Path::new(p))) {
             index_text_file(&file_t, &mut acc, p, src);
             continue;
         }
@@ -230,6 +240,12 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
             n_skip += 1;
         }
     }
+    affected_other.extend(acc.other_names);
+    languages::insert_exports(&export_t, &acc.exports);
+    languages::spread_through_exports(&export_t, &mut affected_other);
+    // file の増減と `export *` の変化は、名前に関係なく import の行き先を変える。
+    let added_ts: HashSet<String> = to_add.iter().map(|(p, _)| p.to_string()).filter(|p| lang_of(Path::new(p)) == LANG_TS).collect();
+    config_changed |= added_ts != removed_ts || affected_other.contains("*");
     for name in acc.defs.keys() {
         affected.insert(name.clone()); // 新規定義した名前も incoming 再解決の対象
     }
@@ -248,7 +264,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
             for_all.insert(txt(it.entity(e).get("trait_name")));
         }
     }
-    let rz = Resolver::new(&defs, &file_t, load_field_types(field_t.as_ref()), for_all);
+    let rz = Resolver::new(&defs, &file_t, &sym_t, &export_t, load_field_types(field_t.as_ref()), for_all);
 
     // 7. incoming 再解決: 影響名を callee に持つ「既存 (=未変更ファイル) の call」を
     //    delete + 再挿入して callee_sym/res を最新化。この時点で存在する該当 call は
@@ -261,7 +277,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
     for name in &affected {
         for col in ["callee", "recv_ty", "recv_fn"] {
             for ce in call_t.where_eq(col, name.as_str()).find().unwrap_or_default() {
-                if seen.insert(ce) {
+                if num(call_t.entity(ce).get("lang")) == LANG_RUST && seen.insert(ce) {
                     targets.push(ce);
                 }
             }
@@ -276,24 +292,49 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
             targets.push(ce);
         }
     }
+    // TS / Swift の再解決で既存の Rust の SCIP 確定を上書きしない。
+    for name in &affected_other {
+        for ce in call_t.where_eq("callee", name.as_str()).find().unwrap() {
+            if num(call_t.entity(ce).get("lang")) != LANG_RUST && seen.insert(ce) {
+                targets.push(ce);
+            }
+        }
+    }
+    if affected_other.contains("default") {
+        // default import は手元の名前で記録しているので、公開名の側から引く。
+        for ce in call_t.where_eq("qual", "default").find().unwrap() {
+            if num(call_t.entity(ce).get("lang")) == LANG_TS && seen.insert(ce) {
+                targets.push(ce);
+            }
+        }
+    }
+    if config_changed {
+        for ce in call_t.where_eq("lang", LANG_TS).find().unwrap() {
+            if !txt(call_t.entity(ce).get("qual_root")).is_empty() && seen.insert(ce) {
+                targets.push(ce);
+            }
+        }
+    }
     let mut reresolved = 0u64;
     {
         for ce in targets {
             let er = call_t.entity(ce);
             let name = txt(er.get("callee"));
-            let Some(Value::Ref(caller)) = er.get("caller") else { continue };
+            let caller = ref_of(er.get("caller"));
+            if caller == 0 && num(er.get("lang")) == LANG_RUST { continue; }
             let Some(Value::Ref(file)) = er.get("file") else { continue };
             let qual_s = txt(er.get("qual"));
             let cs = CallSite {
+                lang: num(er.get("lang")),
                 caller,
-                caller_container: txt(sym_t.entity(caller).get("container")),
+                caller_container: if caller == 0 { String::new() } else { txt(sym_t.entity(caller).get("container")) },
                 file,
                 rel_path: String::new(), // update は syn 再解決 (rel_path/col は使わない)
                 name,
                 qualifier: if qual_s.is_empty() { None } else { Some(qual_s) },
                 is_method: num(er.get("is_method")) >= M_RECV,
                 self_recv: num(er.get("is_method")) == M_SELF,
-                as_value: num(er.get("res")) == R_VALUE, // 値渡し参照は再解決後も候補どまり
+                as_value: matches!(num(er.get("res")), R_VALUE | R_PENDING_VALUE), // 値渡し参照は再解決後も候補どまり
                 in_macro: num(er.get("res")) == R_MACRO,  // 字句走査由来も同じく候補どまり
                 recv: Recv { ty: txt(er.get("recv_ty")), via_fn: txt(er.get("recv_fn")), via_try: num(er.get("recv_try")) == 1, root: txt(er.get("recv_root")), chain: txt(er.get("recv_chain")) },
                 qual_root: txt(er.get("qual_root")),

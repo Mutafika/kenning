@@ -259,23 +259,28 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     // eid 予約は実データ規模 (ファイル数) から見積もる。過剰予約はファイルを太らせ open を遅くする。
     // growable なので不足したら enchudb が伸ばす (build 時コストのみ)。ref は --scip 時のみ大きく。
     // cap_mult は枯渇リトライ時に上がる (1 → 4 → 16 → 64)。file 数は不変なので掛けない。
-    let ws = walk_index_set(dir); // 1 回だけ walk (見積りと本走査で共用)
-    let n_files_est = ws.rs.len().max(1) as u32;
-    // file 表だけは非 Rust テキストも載る (sym/call 系の見積りは Rust ファイル数のまま)。
+    let mut ws = walk_index_set(dir); // 1 回だけ walk (見積りと本走査で共用)
+    let mut code = ws.rs;
+    let rust_count = code.len();
+    ws.text.retain(|p| {
+        if has_symbols(lang_of(p)) { code.push(p.clone()); false } else { true }
+    });
+    let n_files_est = code.len().max(1) as u32;
     let n_text_est = ws.text.len() as u32;
     // file 数だけの見積りは「少数の巨大 file」で外れる (ravn: 46 files / 160k 行 / 41,792 call で
-    // 32,768 を枯渇 → 4x で焼き直し = full index 2 回)。.rs の総 byte でも見積もり、大きい方を取る。
+    // 32,768 を枯渇 → 4x で焼き直し = full index 2 回)。コードの総 byte でも見積もり、大きい方を取る。
     // 実測 (6 repo): call ≤ 10.4/KB、sym ≤ 1.3/KB、impl ≤ 0.3/KB → 余裕 2 倍強。
-    let rs_kb = (ws.rs.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>() / 1024) as u32;
+    let code_kb = (code.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>() / 1024) as u32;
     let file_cap = ((n_files_est + n_text_est) * 2).max(1_024);
     let dir_cap = (ws.dirs.len() as u32 * 2).max(256);
-    let sym_cap = (n_files_est * 64).max(rs_kb * 3).max(8_192) * cap_mult; // enchudb 実測 ~17 sym/file、余裕 64
-    let call_cap = (n_files_est * 400).max(rs_kb * 24).max(32_768) * cap_mult; // 実測 ~154 call/file、余裕 400
-    let ref_cap = if scip_path.is_some() { (n_files_est * 400).max(rs_kb * 24).max(32_768) * cap_mult } else { 1_024 };
-    let impl_cap = (n_files_est * 16).max(rs_kb).max(1_024) * cap_mult; // impl Trait for Type edge
+    let sym_cap = (n_files_est * 64).max(code_kb * 3).max(8_192) * cap_mult; // enchudb 実測 ~17 sym/file、余裕 64
+    let call_cap = (n_files_est * 400).max(code_kb * 24).max(32_768) * cap_mult; // 実測 ~154 call/file、余裕 400
+    let ref_cap = if scip_path.is_some() { (n_files_est * 400).max(code_kb * 24).max(32_768) * cap_mult } else { 1_024 };
+    let impl_cap = (n_files_est * 16).max(code_kb).max(1_024) * cap_mult; // impl Trait for Type edge
     let extref_cap = if scip_path.is_some() { (n_files_est * 100).max(8_192) * cap_mult } else { 1_024 };
+    let export_cap = (code_kb * 3).max(1_024) * cap_mult; // `export { .. }` 1 名前 = 1 行
     let field_cap = sym_cap; // field 数は定義数と同程度
-    let max_entities = (file_cap + dir_cap + sym_cap + call_cap + ref_cap + impl_cap + extref_cap + field_cap) * 11 / 10; // +10% 余白
+    let max_entities = (file_cap + dir_cap + sym_cap + call_cap + ref_cap + impl_cap + extref_cap + field_cap + export_cap) * 11 / 10; // +10% 余白
     // vocab の語数 (文字列の種類) は entity 数と比例しない。enchudb 既定の max_entities × 16 は実需の数百倍で、
     // hash 索引は予約全域に slot が散るので予約 ≒ disk 消費になる (#15、充填 0.2〜0.6%)。実測の語数は
     // call-site の 0.4〜0.7 倍 (4 repo) — call 枠 (実数の ~2.6 倍で見積もり済み) + 定義・file・外部 symbol の名前で
@@ -317,6 +322,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         .unwrap();
     db.table("sym")
         .tag("name")
+        .number("lang")
         .number("kind")
         .number("vis")
         .number("is_async")
@@ -350,8 +356,10 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         // **列順に意味がある**: enchudb の `.all()` は先頭列の index を走査するので、値が無い行は
         // 全走査から消える。item 直下の参照 (caller 無し) を落とさないよう、常に値がある callee を先頭に。
         .tag("callee")            // 単純名 (text fallback / 表示用)
+        .number("lang")
         .ref_to("caller", "sym")  // 呼び出し元 sym (item 直下は未 set)
         .ref_to("callee_sym", "sym") // 解決先 sym (未解決なら未 set = Null)
+        .ref_to("value_sym", "sym") // 値の参照先。直接呼び出しの callee_sym とは別
         .number("res")            // 信頼度 (R_UNRESOLVED..R_EXTERNAL)
         .tag("qual")              // 修飾 (Type::/mod::。無ければ "")。増分の再解決用に永続化
         .number("is_method")      // x.f() 形式か。同上
@@ -411,6 +419,15 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         .with_capacity(field_cap)
         .build()
         .unwrap();
+    // TS の宣言に付かない export (`export { a as b } from`、`export *`、default)。file 別 = 増分で purge/再挿入。
+    db.table("export")
+        .tag("exported")
+        .tag("local")
+        .tag("module")
+        .ref_to("file", "file")
+        .with_capacity(export_cap)
+        .build()
+        .unwrap();
 
     let file_t = db.get_table("file").unwrap();
     let dir_t = db.get_table("dir").unwrap();
@@ -429,7 +446,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
 
     // ── pass1: 全ファイルを歩いて sym を挿入 + call-site を deferred 収集 ──
     //    parse は worker で並列 (facts の中間表現に落とす)、挿入は eid の採番順 = walk 順を保つため main で逐次。
-    for batch in ws.rs.chunks(PARSE_BATCH) {
+    for batch in code.chunks(PARSE_BATCH) {
         for (p, facts) in batch.iter().zip(extract_parallel(batch)) {
             match facts {
                 Some(facts) => {
@@ -440,7 +457,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
             }
         }
     }
-    // ── pass1b: 非 Rust テキストを file 表に載せる (sym 無し = `text` の対象が増えるだけ) ──
+    // ── pass1b: その他のテキストを file 表に載せる (sym 無し = `text` の対象が増えるだけ) ──
     let mut n_text = 0u64;
     for p in &ws.text {
         let Some(src) = read_text_file(p) else { continue };
@@ -453,8 +470,6 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
 
     // ── pass2: callee を解決して call を挿入。SCIP があれば位置 join、無ければ syn ヒューリ ──
     let t2 = Instant::now();
-    // 値渡し参照のうち定義表に無い名前 (= 局所変数) は記録しないので、pending より少なくなる。
-    let n_call = acc.pending.iter().filter(|cs| !(cs.as_value || cs.in_macro) || acc.defs.contains_key(&cs.name)).count() as u64;
     let mut res_counts = [0u64; RES_NAMES.len()]; // [unresolved, unique, qualified, ambiguous, value-ref]
     let mut scip_ws = 0u64; // SCIP occurrence が workspace 定義に確定
     let mut scip_external = 0u64; // SCIP は symbol を知ってるが自 index 外 (std/dep)
@@ -468,6 +483,8 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     if let Some(ft) = db.get_table("field") {
         insert_fields(&ft, &acc.fields);
     }
+    let export_t = db.get_table("export").unwrap();
+    languages::insert_exports(&export_t, &acc.exports);
     let field_types = {
         let mut m = FieldTypes::new();
         for (_, f) in &acc.fields {
@@ -476,12 +493,14 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         m
     };
     let for_all: HashSet<String> = acc.impls.iter().filter(|i| i.for_all).map(|i| i.trait_name.clone()).collect();
-    let rz = Resolver::new(&acc.defs, &file_t, field_types, for_all);
+    let rz = Resolver::new(&acc.defs, &file_t, &sym_t, &export_t, field_types, for_all);
     for cs in &acc.pending {
-        if (cs.as_value || cs.in_macro) && !acc.defs.contains_key(&cs.name) {
+        if cs.lang == LANG_RUST && (cs.as_value || cs.in_macro) && !acc.defs.contains_key(&cs.name) {
             continue; // 定義表に無い名前 = 局所変数 / 外部。call 表をノイズで膨らませない
         }
-        let (target, res) = if cs.in_macro {
+        let (target, res) = if cs.lang != LANG_RUST {
+            resolve_call(cs, &rz)
+        } else if cs.in_macro {
             (None, R_MACRO) // 字句走査の当て推量 → SCIP があっても確定させない
         } else if cs.as_value {
             // 値として渡しただけ = 呼ぶのは渡した先。SCIP が参照を知っていても **call として確定させない**
@@ -545,7 +564,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         } else {
             resolve_call(cs, &rz)
         };
-        res_counts[res as usize] += 1;
+        if res != R_PENDING_VALUE { res_counts[res as usize] += 1; }
         do_insert_call(&call_t, cs, target, res);
     }
     if diag {
@@ -564,6 +583,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     // 率の分母は **外部呼び出しを除いた repo 内 call-site**。std/dep への呼び出しは index に
     // 定義が無く解決不能なので、混ぜると corpus の外部依存率を精度として報告してしまう。
     let n_ext = res_counts[R_EXTERNAL as usize];
+    let n_call: u64 = res_counts.iter().sum();
     let n_local = n_call - n_ext;
     let pct = pct_of(resolved as usize, n_local as usize);
     if !quiet() {
@@ -571,7 +591,9 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
             "indexed: {} files (+{} text) / {} symbols / {} call-sites (parse {:?} + resolve {:?}, {} parse-skip)",
             n_files, n_text, n_sym, n_call, parse_el, resolve_el, n_skip
         );
-        if acc.scip.is_some() {
+        if code.len() > rust_count {
+            eprintln!("resolve[mixed]: {n_local} in-repo calls, {resolved} confirmed ({pct:.1}%), {n_ext} external. TypeScript / Swift use syntax only");
+        } else if acc.scip.is_some() {
             eprintln!(
                 "resolve[SCIP]: {} in-repo calls, {} confirmed ({pct:.1}%) = SCIP {} + syn recovered {} (best-effort for inactive cfg / SCIP silence) — external/std {} (SCIP-identified {}), unresolved {}",
                 n_local,

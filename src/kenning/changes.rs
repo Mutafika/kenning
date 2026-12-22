@@ -124,7 +124,7 @@ pub(crate) fn take_snapshot(db: &Database) -> (Snapshot, CallSites) {
     // call 表を 1 パス: 確定 callers 数 (callee_sym 逆引き) と、名前 → 呼び出し位置。
     let mut callers: HashMap<EntityId, u32> = HashMap::new();
     let mut sites = CallSites::new();
-    for c in call_t.all().find().unwrap_or_default() {
+    for c in call_t.where_eq("lang", LANG_RUST).find().unwrap_or_default() {
         let er = call_t.entity(c);
         if let Some(Value::Ref(t)) = er.get("callee_sym") {
             *callers.entry(t).or_default() += 1;
@@ -138,7 +138,7 @@ pub(crate) fn take_snapshot(db: &Database) -> (Snapshot, CallSites) {
 
     let mut rows: Vec<(String, SnapRow)> = Vec::new();
     for kind in [K_FN, K_METHOD] {
-        for e in sym_t.where_eq("kind", kind).find().unwrap_or_default() {
+        for e in sym_t.where_eq("kind", kind).where_eq("lang", LANG_RUST).find().unwrap_or_default() {
             let er = sym_t.entity(e);
             let qual = sym_qual(&sym_t, e);
             let base = format!("{}\t{}\t{}\t{qual}", txt(er.get("crate_")), txt(er.get("module")), kind_name(kind));

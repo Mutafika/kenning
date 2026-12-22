@@ -75,6 +75,11 @@ regex = "1"
 # 正確な名前解決 = rust-analyzer の SCIP 出力を食う (occurrence を位置で syn と join)。
 scip = "0.5"
 protobuf = "3"
+# TypeScript / TSX と Swift の構文木。tsconfig.json の paths は静的な JSON のみ読む。
+serde_json = "1"
+tree-sitter = "0.26"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-swift = "0.7.4"
 
 [profile.release]
 opt-level = 3

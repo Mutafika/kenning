@@ -1,6 +1,6 @@
 # kenning
 
-**Semantic code search for Rust, built for AI coding agents.**
+**Code navigation for Rust, TypeScript / TSX and Swift, built for AI coding agents.**
 [日本語 README](README.ja.md)
 
 *A [kenning](https://en.wikipedia.org/wiki/Kenning) is the Old Norse art of compressing a
@@ -17,6 +17,26 @@ of RAM, no index ceremony.
 cd your-rust-repo
 kenning callers finish_with_oplog     # that's it — the index builds itself on first use
 ```
+
+## TypeScript and Swift
+
+Run the same commands from a mixed repo, a TypeScript project or a Swift package. No Node or Swift toolchain is needed.
+
+```bash
+kenning context Home lang:ts
+kenning callers Hero lang:ts
+kenning callers ContentView::refresh lang:swift --audit
+kenning read ContentView::body lang:swift --max-lines 40
+kenning text refresh lang:swift
+```
+
+Tree-sitter extracts declarations and calls from `.ts`, `.tsx`, `.mts`, `.cts` and `.swift` files.
+Call resolution uses syntax and imports. Check candidates when the receiver type or overload is unclear.
+Callbacks such as `items.map(save)`, `onClick={save}` and `Button(action: save)` appear as `[value-ref]` candidates.
+Add `--audit` to `callers` to check remaining whole-word matches in indexed source files.
+The languages have separate call graphs. Use `lang:rust`, `lang:ts` or `lang:swift` to narrow a name.
+See [language support](docs/GUIDE.md#language-support) for the scope of each command.
+The Rust-specific analysis and benchmarks below use syn and optionally rust-analyzer.
 
 ## Why
 
@@ -55,17 +75,17 @@ That's the whole install — the [enchudb](https://github.com/Mutafika/enchudb) 
 pulled in as a pinned git dependency (`--locked` keeps every dependency at the tested version).
 For precise mode (`bake`), also have rust-analyzer available (`rustup component add rust-analyzer`).
 
-Requirements: Rust 1.89+. Tested on macOS (arm64) and Linux (Ubuntu, arm64), with CI on both;
+Building requires Rust 1.89+ and a C compiler for the Tree-sitter grammars. Tested on macOS (arm64) and Linux (Ubuntu, arm64), with CI on both;
 Windows is untested.
 
-A distro Rust works too: on Ubuntu 26.04, `sudo apt install cargo` (Rust 1.93) is all you need.
+A distro Rust works too: on Ubuntu 26.04, `sudo apt install cargo build-essential` provides the build tools.
 Unlike rustup it does not put `~/.cargo/bin` on your `PATH` — add it
 (`export PATH="$HOME/.cargo/bin:$PATH"`) or run `~/.cargo/bin/kenning`.
 
 ### Use it from an AI agent
 
 Paste the short [CLAUDE.md](CLAUDE.md) of this repo (~2 KB) into your agent's instructions
-(`CLAUDE.md`, `AGENTS.md`, …) for the Rust repos you work on. That is all the setup: the
+(`CLAUDE.md`, `AGENTS.md`, …) for the repos you work on. That is all the setup: the
 agent runs `kenning <command>` in the repo, and the index builds and refreshes itself. Keep
 it short — in our agent A/B a 1.5 KB guide beat the full 15 KB one (see below).
 
@@ -93,6 +113,9 @@ enchudb-oplog = { path = "../enchudb/crates/enchudb-oplog" }
 kenning def     <name> [path:S]     definition + signature + first doc line (hover)
                                     (<name> also takes the qualified `Type::method` form, so a name
                                     kenning prints can be pasted straight back as an argument)
+kenning context <name> [container] [crate:X] [path:S]
+                                    definition, direct callers and callees, and related tests
+                                    (5 per group by default, --limit 0 for all)
 kenning read    <name> [container] [crate:X] [path:S] [--all]
                                     the definition body itself (def + file-read in one step);
                                     narrow same-named symbols, or --all to print every one
@@ -100,6 +123,8 @@ kenning read    <path>:<line>       the item enclosing that line (grep -n → se
 kenning read    <path>:<from>-<to>  a line range (`sed -n 'A,Bp'`), headed by the definitions /
                                     headings the range spans
 kenning read    <file>#<heading>    one .md heading / .toml [table] / .yml key section
+                                    Use --max-lines N with any read form to cap source lines per body
+                                    (default 400, 0 for unlimited). Truncated output gives the next range.
 kenning find    <substr>            fuzzy discovery over symbol names *and* file names
                                     (the `find -name '*x*'` half, so "where is that file" stays here)
 kenning text    <term>... [-e] [--and] [--files] [path:S]
@@ -108,7 +133,7 @@ kenning text    <term>... [-e] [--and] [--files] [path:S]
                                     table). Several terms = OR by default, --and = every term on
                                     the line (`grep X | grep Y`), -e = regex, --files = per-file
                                     hit counts (`rg -c`, for triaging a wide term), path: = dir filter
-kenning callers <name> [container] [crate:X] [path:S]  who-calls: confirmed ∪ unresolved candidates,
+kenning callers <name> [container] [crate:X] [path:S] [--audit]  who-calls: confirmed ∪ unresolved candidates,
                                     with positions (container `-` = the free fn; crate: / path: also narrow)
 kenning callees <name> [container] [path:S]  outgoing calls
 kenning edges                       all cross-file call edges, aggregated (from\tto\tcount TSV)
@@ -119,6 +144,8 @@ kenning impact  <name> [container] [--confirmed-only]
                                     references (map(f)) are followed by default — for a blast
                                     radius, a miss is worse than a maybe
 kenning tests   <name> [container]  tests that reach this symbol = impact ∩ is_test ([d] confirmed / [c1] via a candidate edge)
+kenning tests   --since HEAD        tests for edited Rust functions and methods, including body-only edits
+                                    and untracked files. [d0] marks edited tests. Accepts any Git commit.
 kenning path    <from> <to>         one call path from A to B (forward BFS; continues through same-named delegation)
 kenning across  <name>              cross-repo precise references over every indexed repo
 kenning search  kind:method vis:pub container:Engine path:engine.rs   faceted equality-AND
@@ -166,7 +193,7 @@ wrong:
 | `--db <path>` / `KENNING_DB` | use an explicit index (an explicit db is never auto-indexed) |
 | `KENNING_NO_AUTO=1` | no auto index / update at all |
 | `KENNING_NO_STALE=1` | keep auto-indexing, skip the per-query freshness check |
-| `KENNING_NO_IGNORE=1` | index gitignored `.rs` too (repos whose build generates sources) |
+| `KENNING_NO_IGNORE=1` | include ignored files such as generated Swift bindings when indexing and updating |
 | `KENNING_BAKE_TIMEOUT=<sec>` | cap one rust-analyzer run (default 900). On timeout `bake` kills the process group, falls back to default features, and remembers that choice per repo |
 | `KENNING_BAKE_DEFAULT_FEATURES=1` | skip `features = "all"` from the start |
 | `KENNING_BAKE_RUSTFLAGS=<flags>` | extra `RUSTFLAGS` for the rust-analyzer run — for repos whose code is behind a custom cfg that never appears in `Cargo.toml` (`--cfg tokio_unstable` moves tokio from 59.2 % to 65.0 %) |

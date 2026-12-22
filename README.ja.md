@@ -1,6 +1,6 @@
 # kenning
 
-**Rust のためのセマンティックコード検索 — AI コーディングエージェント向けに設計。**
+**Rust・TypeScript / TSX・Swift のコード検索 — AI コーディングエージェント向けに設計。**
 [English README](README.md)
 
 *[kenning](https://en.wikipedia.org/wiki/Kenning) は、概念を凝縮した短い名前に畳む
@@ -17,6 +17,26 @@
 cd your-rust-repo
 kenning callers finish_with_oplog     # これだけ — index は初回クエリで自分で建つ
 ```
+
+## TypeScript と Swift
+
+混在リポジトリでも、単独の TypeScript プロジェクトや Swift パッケージでも同じコマンドを使える。
+Node や Swift のインストールは不要。
+
+```bash
+kenning context Home lang:ts
+kenning callers Hero lang:ts
+kenning callers ContentView::refresh lang:swift --audit
+kenning read ContentView::body lang:swift --max-lines 40
+kenning text refresh lang:swift
+```
+
+`.ts`・`.tsx`・`.mts`・`.cts`・`.swift` の定義と呼び出しを Tree-sitter で抽出する。
+構文と import を手掛かりに解決し、受け手の型やオーバーロードを決められない呼び出しは候補に残す。
+`items.map(save)`・`onClick={save}`・`Button(action: save)` などの関数の受け渡しは `[value-ref]` 候補として表示する。
+`callers --audit` を使うと、索引対象のソース内で単語が一致した残りの行も `[text]` で確認できる。
+言語ごとに呼び出しを追跡し、同名の定義は `lang:rust`・`lang:ts`・`lang:swift` で絞れる。
+詳しくは [言語別の対応範囲](docs/GUIDE.md#language-support) を参照。以下の syn と rust-analyzer による解析・実測は Rust が対象。
 
 ## なぜ
 
@@ -57,16 +77,16 @@ cargo install --git https://github.com/Mutafika/kenning --locked
 精密モード（`bake`）を使うなら rust-analyzer も用意する
 （`rustup component add rust-analyzer`）。
 
-動作環境: Rust 1.89 以上。macOS (arm64) と Linux (Ubuntu, arm64) で確認済み、CI も両方で回している。
+ビルドには Rust 1.89 以上と Tree-sitter の文法をコンパイルする C コンパイラが必要。macOS (arm64) と Linux (Ubuntu, arm64) で確認済み、CI も両方で回している。
 Windows は未確認。
 
-ディストリの Rust でも入る — Ubuntu 26.04 なら `sudo apt install cargo`（Rust 1.93）だけで足りる。
+ディストリの Rust でも入る — Ubuntu 26.04 なら `sudo apt install cargo build-essential` でビルド環境が揃う。
 ただし rustup と違って `~/.cargo/bin` を `PATH` に入れないので、
 `export PATH="$HOME/.cargo/bin:$PATH"` を足すか `~/.cargo/bin/kenning` で呼ぶ。
 
 ### AI agent から使う
 
-この repo の短い [CLAUDE.md](CLAUDE.md)（~2 KB）を、作業する Rust repo の agent 向け指示
+この repo の短い [CLAUDE.md](CLAUDE.md)（~2 KB）を、作業する repo の agent 向け指示
 （`CLAUDE.md`、`AGENTS.md` など）に貼るだけ。agent は repo で `kenning <command>` を打ち、index は
 勝手に作られて更新される。短いまま使う — 実 agent の A/B では 1.5 KB の案内が 15 KB の全文に勝った（下記）。
 
@@ -93,6 +113,9 @@ enchudb-oplog = { path = "../enchudb/crates/enchudb-oplog" }
 ```
 kenning def     <name> [path:S]     定義 + シグネチャ + doc 1 行目 (hover 相当)
                                     (<name> は Type::method 形でも可 — 出力の修飾名をそのまま渡せる)
+kenning context <name> [container] [crate:X] [path:S]
+                                    定義・直接の呼び元と呼び先・関連テストを一覧表示
+                                    (既定は各組 5 件、--limit 0 で全件)
 kenning read    <name> [container] [crate:X] [path:S] [--all]
                                     定義本体をそのまま出力 (def + ファイル読みを 1 手に)。
                                     同名は crate:/path:/container で絞る、--all で全部出す
@@ -100,6 +123,8 @@ kenning read    <path>:<line>       その行を囲む item の本体 (grep -n �
 kenning read    <path>:<from>-<to>  行範囲 (sed -n 'A,Bp' の代わり)。範囲が跨ぐ定義 /
                                     見出しを頭に列挙する
 kenning read    <file>#<見出し>      .md の見出し / .toml の [table] / .yml のキー配下
+                                    各 read で --max-lines N を指定すると本文を 1 件あたり N 行に制限
+                                    (既定 400、0 で無制限)。省略時は続きの行範囲を表示
 kenning find    <substr>            symbol 名 + ファイル名 (basename) の部分一致 (発見用。
                                     `find -name '*x*'` 相当も兼ねる)
 kenning text    <term>... [-e] [--and] [--files] [path:S]
@@ -108,7 +133,7 @@ kenning text    <term>... [-e] [--and] [--files] [path:S]
                                     複数語は既定 OR / --and で全語 AND (grep X | grep Y)、
                                     -e で正規表現、--files で file 別件数だけ (rg -c 相当の
                                     triage)、path: で dir 絞り
-kenning callers <name> [container] [crate:X] [path:S]  who-calls: 確実 ∪ 未確定候補を位置付きで
+kenning callers <name> [container] [crate:X] [path:S] [--audit]  who-calls: 確実 ∪ 未確定候補を位置付きで
                                     (同名は container で、自由関数は `-` か crate: / path: で絞る)
 kenning callees <name> [container] [path:S]  呼ぶ先 (outgoing)
 kenning edges                       全 cross-file call edge を集計 (from\tto\tcount TSV)
@@ -118,6 +143,8 @@ kenning impact  <name> [container] [--confirmed-only]
                                     推移的 callers = 変更の影響範囲 (逆 BFS)。既定は値渡し参照
                                     (map(f)) も辿る — 影響範囲は見落としの方が危険なので
 kenning tests   <name> [container]  この symbol に届くテスト = impact ∩ is_test ([d] 確定 / [c1] 候補経由)
+kenning tests   --since HEAD        変更した Rust 関数・メソッドに届くテスト。本体だけの編集と未追跡ファイルも対象。
+                                    [d0] は編集したテスト自身。HEAD の代わりに任意の Git コミットを指定可
 kenning path    <from> <to>         A から B への呼び出し経路 1 本 (前方 BFS、同名の委譲は先まで続ける)
 kenning across  <name>              index 済み全 repo 横断の精密参照
 kenning search  kind:method vis:pub container:Engine path:engine.rs   faceted 等値 AND
@@ -160,7 +187,7 @@ kenning --version                   バージョン
 | `--db <path>` / `KENNING_DB` | 明示 db を使う (明示 db は自動 index しない) |
 | `KENNING_NO_AUTO=1` | 自動 index / update を全部止める |
 | `KENNING_NO_STALE=1` | 自動 index は活かしたまま、クエリごとの鮮度チェックだけ止める |
-| `KENNING_NO_IGNORE=1` | gitignore 済みの `.rs` も索引 (生成コードを compile する repo 用) |
+| `KENNING_NO_IGNORE=1` | 索引の作成・更新時に ignore 規則を無効化し、生成された Swift バインディングなども含める |
 | `KENNING_BAKE_TIMEOUT=<秒>` | rust-analyzer 1 回の上限 (既定 900)。超えたら `bake` は process group ごと kill して default features に退避し、その選択を repo ごとに記憶する |
 | `KENNING_BAKE_DEFAULT_FEATURES=1` | 最初から `features = "all"` を試さない |
 | `KENNING_BAKE_RUSTFLAGS=<flags>` | rust-analyzer 実行時に足す `RUSTFLAGS`。Cargo.toml に現れない custom cfg で囲われた repo 用 (`--cfg tokio_unstable` で tokio は 59.2% → 65.0%) |

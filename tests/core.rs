@@ -2415,6 +2415,8 @@ fn direct() { inner(); }
     assert!(row("through_trait").contains("[c1]"), "trait 経由で届くテストは [c1] に出るはず:\n{out}");
     assert!(row("only_drops").is_empty(), "drop(x) を Drop::drop の呼び出し候補にした:\n{out}");
     assert!(out.contains("via candidates"), "候補経由の件数行が無い:\n{out}");
+    let ctx = query(&["context", "Timer::next"], &db);
+    assert!(ctx.contains("candidate callers") && ctx.contains("Wrap::step") && ctx.contains("[c1]") && ctx.contains("through_trait"), "{ctx}");
     let imp = query(&["impact", "inner"], &db);
     assert!(imp.contains("via candidates") && imp.contains("through_trait"), "impact にも候補経由の層が出るはず:\n{imp}");
     // callers と同じ絞り込み (path: / crate:) が効く。同名の自由関数を tests / impact で選べないと grep に戻る。
@@ -2637,4 +2639,634 @@ fn t() { tested_root(); via_dyn(&S); }
     let all = query(&["uncovered"], &db);
     let (strong, rest) = all.split_once("# reached only via candidate edges").unwrap_or((&all, ""));
     assert!(!strong.contains("fn lonely") && rest.contains("fn lonely"), "trait 経由でのみ届く物は候補側:\n{all}");
+}
+
+#[test]
+fn tests_since_selects_changed_bodies_and_tests_once() {
+    let dir = tmp();
+    write_fixture(&dir, OTHER_RS);
+    let extra = dir.join("src/空 白.rs");
+    std::fs::write(&extra, "#[test]\nfn extra_check() {}\n").unwrap();
+    git_in(&dir, &["init", "-q"]);
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-qm", "base"]);
+    let db = tmp().join("k.db");
+    index(&dir, &db);
+    let run = || query(&["tests", "--since", "HEAD"], &db);
+    assert!(run().contains("0 changed Rust files"));
+
+    // 削除だけの hunk は mid の内部。呼び先 target は変更されていない。
+    let edited = LIB_RS.replacen("    target();\n", "", 1);
+    std::fs::write(dir.join("src/lib.rs"), &edited).unwrap();
+    update(&dir, &db);
+    let out = run();
+    assert!(out.contains("1 changed functions") && out.contains("[d2]") && out.contains("reaches_target"), "{out}");
+
+    // 複数起点 + staged + 未追跡。cfg(test) 内の helper は実行 filter に載せない。
+    std::fs::write(&extra, "#[test]\nfn extra_check() { assert!(true); }\n").unwrap();
+    git_in(&dir, &["add", "src/空 白.rs"]);
+    std::fs::write(dir.join("src/lib.rs"), edited.replace("fn target() {}", "fn target() { let _ = 3; }")).unwrap();
+    std::fs::write(dir.join("src/new.rs"), "#![cfg(test)]\nfn helper() {}\n#[tokio::test]\nasync fn new_check() { helper(); }\n").unwrap();
+    update(&dir, &db);
+    let out = run();
+    assert!(out.contains("3 changed Rust files") && out.contains("5 changed functions"), "{out}");
+    assert_eq!(out.matches("[d0]").count(), 2, "{out}");
+    assert_eq!(out.matches("fn reaches_target ").count(), 1, "{out}");
+    assert!(out.contains("# run: cargo test -- extra_check new_check reaches_target"), "{out}");
+    let cut = query(&["tests", "--limit", "1", "--since", "HEAD", "--confirmed-only"], &db);
+    assert!(cut.contains("cut at 1") && cut.contains("extra_check new_check reaches_target"), "{cut}");
+    for args in [vec!["--since", "no-such-ref"], vec!["--since"], vec!["target", "--since", "HEAD"]] {
+        let out = kenning().arg("tests").args(args).arg("--db").arg(&db).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+}
+
+#[test]
+fn tests_since_does_not_assign_deleted_items_to_neighbors() {
+    let dir = tmp();
+    write_fixture(&dir, "fn first() {}\nfn removed() {}\nfn last() {}\n");
+    git_in(&dir, &["init", "-q"]);
+    git_in(&dir, &["add", "-A"]);
+    git_in(&dir, &["commit", "-qm", "base"]);
+    std::fs::write(dir.join("src/other.rs"), "fn first() {}\nfn last() {}\n").unwrap();
+    std::fs::remove_file(dir.join("src/lib.rs")).unwrap();
+    let db = tmp().join("k.db");
+    index(&dir, &db);
+    let out = query(&["tests", "--since", "HEAD"], &db);
+    assert!(out.contains("0 changed functions") && out.contains("selection may be incomplete"), "{out}");
+}
+
+#[test]
+fn context_groups_neighbors_and_disambiguates_before_traversing() {
+    let (_dir, db) = indexed();
+    let out = query(&["context", "mid", "crate:fix", "path:lib.rs"], &db);
+    assert!(out.contains("fn mid()") && out.contains("confirmed callers: 1") && out.contains("fn top "), "{out}");
+    assert!(out.contains("confirmed callees: 1") && out.matches("fn target ").count() == 1, "{out}");
+    assert!(out.contains("[d2]") && out.contains("reaches_target"), "{out}");
+    let out = query(&["context", "dup"], &db);
+    assert!(out.contains("same-named definitions") && !out.contains("confirmed callers"), "{out}");
+    let out = query(&["context", "C::dup"], &db);
+    assert!(out.contains("dup_via_self") && !out.contains("pub fn dup "), "{out}");
+    let out = query(&["context", "target", "--limit", "1"], &db);
+    assert!(out.contains("confirmed callers: 2") && out.contains("omitted") && out.contains("reaches_target"), "{out}");
+    let out = query(&["context", "target", "path:missing"], &db);
+    assert!(out.contains("not defined") && out.contains("path~missing"), "{out}");
+}
+
+#[test]
+fn read_max_lines_caps_source_per_body_and_preserves_continuations() {
+    let dir = tmp();
+    write_fixture(&dir, "fn mid2() {\n    target();\n}\nstruct Foo;\nimpl Foo {\n    fn mid2() {\n        target();\n    }\n}\n");
+    std::fs::write(dir.join("NOTES.md"), format!("# Title\n{}", "body\n".repeat(410))).unwrap();
+    let db = dir.join("k.db");
+    index(&dir, &db);
+    let count = |out: &str| out.lines().filter(|l| l.split_once('\t').is_some_and(|(n, _)| n.trim().parse::<usize>().is_ok())).count();
+    for arg in ["mid", "src/lib.rs:6", "src/lib.rs:5-8", "NOTES.md#Title", "NOTES.md:2"] {
+        let out = query(&["read", "--max-lines", "2", arg], &db);
+        assert_eq!(count(&out), 2, "{out}");
+        let rest = if arg.starts_with("NOTES") { "NOTES.md:3-411" } else { "lib.rs:7-8" };
+        assert!(out.contains("Continue:") && out.contains(rest), "{out}");
+    }
+    assert_eq!(count(&query(&["read", "NOTES.md#Title"], &db)), 400);
+    assert_eq!(count(&query(&["read", "NOTES.md#Title", "--max-lines", "0"], &db)), 411);
+    assert_eq!(count(&query(&["read", "mid", "--limit", "1"], &db)), 4);
+    let all = query(&["read", "mid2", "--all", "--max-lines", "1"], &db);
+    assert_eq!((count(&all), all.matches("Continue:").count()), (2, 2), "{all}");
+    for bad in [vec!["--max-lines"], vec!["--max-lines", "-1"], vec!["--max-lines", "abc"]] {
+        let out = kenning().args(["read", "mid"]).args(bad).arg("--db").arg(&db).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+}
+
+#[test]
+fn typescript_tsx_navigation_imports_and_incremental_aliases() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let config = dir.join("tsconfig.json");
+    let aliases = r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#;
+    std::fs::write(&config, aliases).unwrap();
+    let lib = dir.join("src/lib.ts");
+    let code = r#"/** Convert a value. */
+export function convert(x: string) { return x.toUpperCase() }
+export interface PageProps { title: string }
+export type ID = number
+export class Store {
+    private save() { convert("saved") }
+    run() { this.save() }
+}
+"#;
+    std::fs::write(&lib, code).unwrap();
+    std::fs::write(dir.join("src/other.ts"), "export function convert() {}").unwrap();
+    std::fs::write(dir.join("src/Page.tsx"), r#"import { convert as upper } from './lib.js'
+export const Page = (props: PageProps) => (
+  <div>{upper(props.title)}</div>
+)
+"#).unwrap();
+    std::fs::write(dir.join("app.tsx"), "import { Page } from '@/Page'\nexport default function App() { return <Page title='hello' /> }").unwrap();
+    index(&dir, &db);
+    let outline = query(&["outline", "lib.ts"], &db);
+    for sym in ["Convert a value.", "class Store", "Store::save", "interface PageProps", "type ID"] {
+        assert!(outline.contains(sym), "missing {sym}: {outline}");
+    }
+    let body = query(&["read", "Page", "lang:ts"], &db);
+    assert!(body.contains("export const Page") && body.contains("<div>") && !body.contains("import {"), "{body}");
+    let ctx = query(&["context", "Page", "lang:typescript"], &db);
+    assert!(ctx.contains("fn App ") && ctx.contains("lib.ts:2") && !ctx.contains("other.ts"), "{ctx}");
+    let out = query(&["callers", "Store::save"], &db);
+    assert!(out.contains("1 confirmed callers") && out.contains("in Store::run"), "{out}");
+    let out = query(&["text", "upper(props", "lang:ts"], &db);
+    assert!(out.contains("(in Page)"), "{out}");
+    assert!(query(&["read", "Page.tsx:3"], &db).contains("export const Page"));
+    assert!(query(&["search", "kind:class", "lang:ts"], &db).contains("class Store"));
+    std::fs::write(&config, "{}").unwrap();
+    update(&dir, &db);
+    assert!(query(&["callers", "Page"], &db).contains("0 confirmed callers"));
+    std::fs::write(&config, aliases).unwrap();
+    std::fs::write(&lib, code.replace("convert", "change")).unwrap();
+    update(&dir, &db);
+    let ctx = query(&["context", "Page"], &db);
+    assert!(ctx.contains("fn App ") && ctx.contains("confirmed callees: 0"), "{ctx}");
+    let fresh = tmp().join("k.db");
+    index(&dir, &fresh);
+    assert_eq!(ctx, query(&["context", "Page"], &fresh));
+}
+
+#[test]
+fn swift_navigation_handles_extensions_ui_and_candidates() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let path = dir.join("src/Screen.swift");
+    let src = r#"import SwiftUI
+protocol Loader { func load() }
+struct Screen: View {
+    var body: some View {
+        Button("Go") { self.refresh() }
+    }
+    /// Update the screen
+    private func refresh() { request() }
+}
+extension Screen {
+    func request() { print("request") }
+}
+class Other {
+    func refresh() {}
+    func unknown(_ x: Any) { x.refresh() }
+}
+actor Worker {
+    func run() async {}
+}
+enum State { case ready }
+"#;
+    std::fs::write(&path, src).unwrap();
+    index(&dir, &db);
+    let out = query(&["outline", "Screen.swift"], &db);
+    for sym in ["protocol Loader", "Loader::load", "struct Screen", "Screen::body", "actor Worker", "async method Worker::run", "enum State"] {
+        assert!(out.contains(sym), "missing {sym}: {out}");
+    }
+    let ctx = query(&["context", "Screen::refresh", "lang:swift"], &db);
+    assert!(ctx.contains("Screen::body") && ctx.contains("Screen::request") && ctx.contains("candidate callers: 1") && ctx.contains("Other::unknown"), "{ctx}");
+    let body = query(&["read", "Screen.swift:5"], &db);
+    assert!(body.contains("var body: some View") && !body.contains("func refresh"), "{body}");
+    let body = query(&["read", "Screen::refresh"], &db);
+    assert!(body.contains("Update the screen") && !body.contains("extension Screen"), "{body}");
+    let text = query(&["text", "Button(", "lang:swift"], &db);
+    assert!(text.contains("(in Screen::body)"), "{text}");
+    std::fs::write(&path, src.replace("request()", "fetch()")).unwrap();
+    update(&dir, &db);
+    assert!(query(&["context", "Screen::refresh"], &db).contains("Screen::fetch"));
+    assert!(query(&["def", "Screen::request"], &db).contains("0 symbols"));
+}
+
+#[test]
+fn mixed_language_calls_do_not_leak_between_graphs() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    write_fixture(&dir, OTHER_RS);
+    std::fs::write(dir.join("src/ui.ts"), "export function target() {}\nfunction tsOnly() { target(); x.target() }").unwrap();
+    std::fs::write(dir.join("src/ui.swift"), "func target() {}\nfunc swiftOnly() { target(); x.target() }").unwrap();
+    index(&dir, &db);
+    let rust = query(&["callers", "target", "lang:rust"], &db);
+    assert!(rust.contains("3 confirmed callers") && !rust.contains("ui."), "{rust}");
+    for (lang, here, other) in [("lang:ts", "tsOnly", "swiftOnly"), ("lang:swift", "swiftOnly", "tsOnly")] {
+        let out = query(&["impact", "target", lang], &db);
+        assert!(out.contains(here) && !out.contains(other) && !out.contains("fn mid "), "{out}");
+        let out = query(&["callers", "target", lang], &db);
+        assert!(out.contains(here) && !out.contains(other) && !out.contains(".rs:"), "{out}");
+        let out = query(&["def", "target", lang], &db);
+        assert!(out.contains("1 symbols") && !out.contains(".rs:"), "{out}");
+    }
+    std::fs::write(dir.join("src/ui.ts"), "export function renamed() {}").unwrap();
+    update(&dir, &db);
+    assert_eq!(rust, query(&["callers", "target", "lang:rust"], &db));
+    assert!(query(&["callers", "target", "lang:swift"], &db).contains("swiftOnly"));
+}
+
+#[test]
+fn non_rust_tests_and_parameter_shadowing() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    std::fs::write(dir.join("src/lib.test.ts"), r#"
+function observe() { return 42 }
+function shadow(observe: () => number) { return observe() }
+test("reads data", () => { expect(observe()).toBe(42) })
+"#).unwrap();
+    std::fs::write(dir.join("src/FeatureTests.swift"), r#"
+func observe() {}
+final class FeatureTests: XCTestCase {
+    func testObserve() { observe() }
+}
+"#).unwrap();
+    index(&dir, &db);
+    for (lang, yes, no) in [("lang:ts", "reads data", "testObserve"), ("lang:swift", "testObserve", "reads data")] {
+        let out = query(&["tests", "observe", lang], &db);
+        assert!(out.contains(yes) && !out.contains(no) && !out.contains("cargo test"), "{out}");
+    }
+    let out = query(&["callers", "observe", "lang:ts"], &db);
+    assert!(!out.contains("in shadow") && out.contains("reads data"), "{out}");
+}
+
+#[test]
+fn auto_indexes_typescript_and_swift_without_rust_or_git() {
+    let home = tmp();
+    for (manifest, file, content) in [
+        ("package.json", "demo.mts", "export const original = () => 1"),
+        ("Package.swift", "demo.swift", "func original() {}"),
+    ] {
+        let dir = home.join(file);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(manifest), if manifest == "package.json" { "{}" } else { "" }).unwrap();
+        let source = dir.join("src").join(file);
+        std::fs::write(&source, content).unwrap();
+        let run = |name| {
+            let out = kenning().args(["read", name]).current_dir(dir.join("src")).env("HOME", &home)
+                .env_remove("KENNING_DB").env_remove("KENNING_NO_AUTO").env_remove("KENNING_NO_STALE").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(run("original").contains(content));
+        let edited = content.replace("original", "updated");
+        std::fs::write(&source, &edited).unwrap();
+        assert!(run("updated").contains(&edited));
+    }
+}
+
+/// bisquit の SwiftUI で見落としていた形。単語検索の各行を定義・コメント・
+/// 直接呼び出し・値参照に分類し、件数だけでなく位置も照合する。
+#[test]
+fn swift_callback_matches_reviewed_text_hits() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let code = r#"struct ContentView {
+    var body: some View {
+        ReadingView(onChanged: refresh)
+    }
+    func refresh() {}
+    func run() { refresh() }
+    func wire() { install(self.refresh) }
+    // refresh
+    let label = "refresh"
+}
+struct Other {
+    func refresh() {}
+    func wireOther() { install(self.refresh) }
+}
+"#;
+    std::fs::write(dir.join("src/View.swift"), code).unwrap();
+    index(&dir, &db);
+    let text = query(&["text", "refresh", "lang:swift"], &db);
+    let calls = query(&["callers", "ContentView::refresh"], &db);
+    let other = query(&["callers", "Other::refresh"], &db);
+    for (i, _) in code.lines().enumerate().filter(|(_, l)| l.contains("refresh")) {
+        let loc = format!("View.swift:{}\t", i + 1);
+        assert!(text.contains(&loc), "missing {loc}: {text}");
+        let hit = |out: &str| out.lines().find(|l| l.contains(&loc) && l.contains("\tin ")).map(|l| l.contains("[value-ref]"));
+        assert_eq!(hit(&calls), match i + 1 { 3 | 7 => Some(true), 6 => Some(false), _ => None }, "{loc}: {calls}");
+        assert_eq!(hit(&other), (i + 1 == 13).then_some(true), "{loc}: {other}");
+    }
+    assert!(calls.contains("1 confirmed callers") && calls.contains("2 unresolved candidates"), "{calls}");
+    let ctx = query(&["context", "ContentView::refresh"], &db);
+    assert!(ctx.contains("candidate callers: 2") && ctx.contains("ContentView::body") && !ctx.contains("wireOther"), "{ctx}");
+    let out = query(&["callees", "ContentView::wire"], &db);
+    assert!(out.contains("value refs") && out.contains("ContentView::refresh") && out.contains("0 confirmed callees"), "{out}");
+}
+
+#[test]
+fn ts_callback_aliases_scopes_and_indirect_calls() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    std::fs::write(dir.join("src/lib.ts"), "export function save() {}").unwrap();
+    std::fs::write(dir.join("src/other.ts"), "export function save() {}").unwrap();
+    let src = r#"import { save as commit } from './lib'
+function Page() {
+    const cb = commit
+    const options = { commit }
+    items.map(commit)
+    items.map(commit => commit())
+    function shadow(commit: Handler) { bind(commit) }
+    return <Button onClick={commit} />
+}
+function direct() { commit() }
+function indirect() { register(commit.bind(null)) }
+function wrapped() { register((commit as Handler)) }
+function member(api: Service) { api["save"]() }
+function negative(api: Service, save: string) { api[save]() }
+function literal() { log("commit") }
+"#;
+    std::fs::write(dir.join("src/Page.tsx"), src).unwrap();
+    index(&dir, &db);
+    let out = query(&["callers", "save", "path:lib.ts"], &db);
+    let sites: Vec<_> = out.lines().filter(|l| l.contains("[value-ref]")).map(|l| {
+        l.split("Page.tsx:").nth(1).unwrap().split('\t').next().unwrap().parse::<usize>().unwrap()
+    }).collect();
+    assert_eq!(sites, [3, 4, 5, 8, 11, 12], "{out}");
+    assert!(out.contains("1 confirmed callers") && out.contains("in direct") && out.contains("in member  [method-name]"), "{out}");
+    assert!(!out.contains("in literal") && !out.contains("in negative") && !out.contains("in shadow"), "{out}");
+    let other = query(&["callers", "save", "path:other.ts"], &db);
+    assert!(!other.contains("[value-ref]") && other.contains("in member") && !other.contains("in Page"), "{other}");
+    let impact = query(&["impact", "save", "path:other.ts"], &db);
+    assert!(!impact.contains("fn Page ") && impact.contains("fn member "), "{impact}");
+}
+
+#[test]
+fn callback_edges_remain_candidates_across_languages_and_updates() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let lib = dir.join("src/target.ts");
+    std::fs::write(dir.join("src/callback.ts"), r#"import { work as task } from "./target"
+function attach() { queue(task) }
+test("ts callback", () => { attach() })
+"#).unwrap();
+    std::fs::write(dir.join("src/Demo.swift"), r#"func work(_ x: Int) {}
+func wire() { install(work(_:)) }
+func shadow(_ work: Handler) { install(work) }
+@Test func swiftCallback() { wire() }
+"#).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn work() {}").unwrap();
+    index(&dir, &db);
+    let args = ["callers", "work", "lang:ts"];
+    assert!(!query(&args, &db).contains("in attach"));
+    std::fs::write(&lib, "export function work() {}").unwrap();
+    update(&dir, &db);
+    for (lang, caller, test, unrelated) in [("lang:ts", "attach", "ts callback", "swiftCallback"), ("lang:swift", "wire", "swiftCallback", "ts callback")] {
+        let out = query(&["callers", "work", lang], &db);
+        assert!(out.contains("0 confirmed callers") && out.contains(&format!("in {caller}  [value-ref]")) && !out.contains("in shadow"), "{out}");
+        for cmd in ["tests", "impact"] {
+            let out = query(&[cmd, "work", lang], &db);
+            assert!(out.contains(test) && !out.contains(unrelated) && out.contains("via candidates"), "{out}");
+            let strict = query(&[cmd, "work", lang, "--confirmed-only"], &db);
+            assert!(!strict.contains(test), "{strict}");
+        }
+    }
+    let before = query(&args, &db);
+    std::fs::write(&lib, "export function renamed() {}").unwrap();
+    update(&dir, &db);
+    let callee = query(&["context", "attach"], &db);
+    assert!(!callee.contains("work"), "{callee}");
+    std::fs::write(&lib, "export function work() {}").unwrap();
+    update(&dir, &db);
+    let fresh = tmp().join("fresh.db");
+    index(&dir, &fresh);
+    assert_eq!(query(&args, &db), before);
+    assert_eq!(query(&args, &fresh), before);
+    assert!(!query(&["callers", "work", "lang:rust"], &db).contains("[value-ref]"));
+}
+
+#[test]
+fn callers_audit_keeps_unaccounted_lines_separate() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let source = r#"function refresh() {}
+function direct() { refresh() }
+function bind() { register(refresh) }
+function mixed() { refresh(); log("refresh") }
+// refresh
+const key = "refresh"
+function refreshLater() {}
+function conditional(enabled: boolean) { queue(enabled && refresh) }
+function missing() { external() }
+"#;
+    std::fs::write(dir.join("src/hooks.ts"), source).unwrap();
+    std::fs::write(dir.join("src/Other.swift"), "func refresh() {}").unwrap();
+    std::fs::write(dir.join("notes.md"), "refresh").unwrap();
+    index(&dir, &db);
+    let plain = query(&["callers", "refresh", "lang:ts"], &db);
+    assert!(!plain.contains("[text]") && plain.contains("in conditional  [value-ref]"), "{plain}");
+    let out = query(&["callers", "refresh", "--audit", "lang:ts", "--limit", "0"], &db);
+    let (calls, audit) = out.split_once("# audit").unwrap();
+    assert_eq!(calls, plain);
+    assert!(audit.contains("7 matching source lines, 4 to review"), "{audit}");
+    for (i, line) in source.lines().enumerate() {
+        let loc = format!("hooks.ts:{}\t", i + 1);
+        let hit = calls.contains(&format!("{loc}in ")) || audit.contains(&loc);
+        assert_eq!(hit, line.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "refresh"), "{loc}: {out}");
+        assert_eq!(audit.contains(&loc), matches!(i + 1, 1 | 4 | 5 | 6), "{loc}: {out}");
+    }
+    let limited = query(&["callers", "refresh", "lang:ts", "--audit", "--limit", "1"], &db);
+    assert_eq!(limited.matches("[text]").count(), 1);
+    assert!(limited.contains("+3 omitted"), "{limited}");
+    let missing = query(&["callers", "external", "lang:ts", "--audit"], &db);
+    assert!(missing.contains("hooks.ts:9\t[text]"), "{missing}");
+}
+
+#[test]
+fn swift_selectors_and_fallback_values_are_not_direct_calls() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    std::fs::write(dir.join("src/View.swift"), r#"class Screen {
+    @objc func refresh() {}
+    func setup() {
+        register(#selector(refresh))
+        let handlers = ["on": refresh, "off": self.refresh]
+        install(custom ?? refresh)
+    }
+    func ignore() {
+        let refresh = other
+        install(refresh)
+    }
+}"#).unwrap();
+    index(&dir, &db);
+    let out = query(&["callers", "Screen::refresh", "--audit"], &db);
+    assert!(out.contains("0 confirmed callers") && out.matches("[value-ref]").count() == 4 && !out.contains("in Screen::ignore"), "{out}");
+}
+
+fn write_files(dir: &std::path::Path, files: &[(&str, &str)]) {
+    for (name, src) in files {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+}
+
+/// Vite の雛形そのままの構成: 根は references だけ、paths はコメントと末尾カンマ入りの別 file。
+#[test]
+fn ts_aliases_follow_jsonc_references_and_extends() {
+    let page = "import { save } from '@/lib'\nexport function Page() { save() }";
+    let paths = r#"{ /* a */ "compilerOptions": { "note": "http://x/*y*/", // b
+        "paths": { "@/*": ["./src/*"], }, }, }"#;
+    for (root, other) in [
+        (r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#, "tsconfig.app.json"),
+        (r#"{ "extends": "./tsconfig.base" }"#, "tsconfig.base.json"),
+    ] {
+        let dir = tmp();
+        let db = tmp().join("k.db");
+        write_files(&dir, &[("tsconfig.json", root), (other, paths), ("src/lib.ts", "export function save() {}"), ("src/Page.ts", page)]);
+        index(&dir, &db);
+        assert!(query(&["callers", "save"], &db).contains("1 confirmed callers"), "{other}");
+        std::fs::write(dir.join(other), "{}").unwrap();
+        update(&dir, &db);
+        assert!(query(&["callers", "save"], &db).contains("0 confirmed callers"), "{other}: update must follow the referenced config");
+    }
+}
+
+/// default import の別名、`export { x }`、barrel (改名 / `*` / 循環)、`memo()` の値。増分でも作り直しと同じ答えになること。
+#[test]
+fn ts_exports_resolve_through_defaults_and_barrels() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let lib = r#"export default function original() {}
+export function save() {}
+function late() {}
+export { late }
+export const Button = forwardRef(() => null)
+export const LIMIT = 3
+const Card = () => null
+"#;
+    let use_ts = r#"import renamed, { late, Button, LIMIT } from './lib'
+import { store, save } from './barrel'
+import Panel from './card'
+import { create } from 'npm-package'
+export function viaDefault() { renamed() }
+export function viaLate() { late() }
+export function viaJsx() { return <Button /> }
+export function viaRename() { store() }
+export function viaStar() { save() }
+export function viaMemo() { return <Panel /> }
+export function viaPackage() { create() }
+export function viaValue() { queue(renamed); queue(LIMIT) }
+"#;
+    write_files(&dir, &[
+        ("src/lib.ts", lib),
+        ("src/card.tsx", "const Card = () => null\nexport default memo(Card)"),
+        ("src/own.ts", "export const create = build()"),
+        ("src/barrel.ts", "export { save as store } from './lib'\nexport * from './loop'"),
+        ("src/loop.ts", "export * from './barrel'\nexport * from './lib'"),
+        ("src/use.tsx", use_ts),
+    ]);
+    index(&dir, &db);
+    let expected = [
+        (vec!["callers", "original"], vec!["1 confirmed", "in viaDefault", "in viaValue  [value-ref]"]),
+        (vec!["callers", "late"], vec!["1 confirmed", "in viaLate"]),
+        (vec!["callers", "Button"], vec!["1 confirmed", "in viaJsx"]),
+        (vec!["callers", "save"], vec!["2 confirmed", "in viaRename", "in viaStar"]),
+        (vec!["callers", "Card", "path:card.tsx"], vec!["1 confirmed", "in viaMemo"]),
+        (vec!["impact", "original"], vec!["fn viaDefault ", "fn viaValue "]),
+    ];
+    let check = |db: &std::path::Path, when: &str| {
+        for (args, wants) in &expected {
+            let out = query(args, db);
+            for want in wants {
+                assert!(out.contains(want), "{when} {args:?}: missing {want}: {out}");
+            }
+        }
+        assert!(!query(&["callers", "LIMIT"], db).contains("viaValue"), "{when}");
+        assert!(query(&["callers", "create"], db).contains("in viaPackage  [external]"), "{when}");
+    };
+    check(&db, "index");
+    // 定義側を消して戻す: 手元の名前 (renamed / store) で記録した呼び出しも付け直される。
+    std::fs::write(dir.join("src/lib.ts"), lib.replace("original", "changed").replace("save", "gone")).unwrap();
+    update(&dir, &db);
+    assert!(query(&["callers", "changed"], &db).contains("in viaDefault"));
+    let fresh = tmp().join("k.db");
+    index(&dir, &fresh);
+    for args in [["callees", "viaRename"], ["callees", "viaStar"], ["callees", "viaDefault"]] {
+        assert_eq!(query(&args, &db), query(&args, &fresh), "{args:?}");
+    }
+    std::fs::write(dir.join("src/lib.ts"), lib).unwrap();
+    update(&dir, &db);
+    check(&db, "restored");
+    // barrel だけの変更、file の移動も同じ。
+    std::fs::write(dir.join("src/loop.ts"), "").unwrap();
+    update(&dir, &db);
+    assert!(query(&["callers", "save"], &db).contains("1 confirmed"));
+    std::fs::write(dir.join("src/loop.ts"), "export * from './barrel'\nexport * from './lib'").unwrap();
+    std::fs::create_dir(dir.join("src/lib")).unwrap();
+    std::fs::rename(dir.join("src/lib.ts"), dir.join("src/lib/index.ts")).unwrap();
+    update(&dir, &db);
+    check(&db, "moved");
+}
+
+/// 同じ綴りの局所束縛は外の定義への呼び出しではない。型の中の引数名は何も隠さない。
+#[test]
+fn local_bindings_hide_outer_definitions_in_ts_and_swift() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    write_files(&dir, &[
+        ("src/a.ts", r#"export function save() {}
+function object(p: any) { const { save } = p; save() }
+function renamed(p: any) { const { x: save = 1 } = p; save() }
+function param({ save }: any) { save() }
+function array() { const [, save] = useState(); save() }
+function loop(xs: any) { for (const save of xs) { save() } }
+function caught() { try {} catch (save) { save() } }
+function hitType(cb: (save: number) => void) { save() }
+function hitKey(p: any) { const { save: other } = p; save() }
+function hitAfter(p: any) { { const { save } = p } save() }
+function outer() { function inner() {} inner() }
+function stranger() { inner() }
+const box = { stop() {} }
+function outside() { stop() }
+"#),
+        ("src/b.swift", r#"func close() {}
+func viaGuard(h: H?) { guard let close = h else { return }; close() }
+func viaIf(h: H?) { if let close = h { close() } }
+func viaCase(h: H?) { if case .some(let close) = h { close() } }
+func viaSwitch(h: H?) { switch h { case .some(let close): close()
+default: break } }
+func viaFor(hs: [H]) { for close in hs { close() } }
+func hitElse(h: H?) { if let close = h { } else { close() } }
+func hitValue() { if let close = close() { } }
+"#),
+    ]);
+    index(&dir, &db);
+    for (name, lang, hits) in [("save", "lang:ts", ["hitType", "hitKey", "hitAfter"].as_slice()), ("close", "lang:swift", &["hitElse", "hitValue"])] {
+        let out = query(&["callers", name, lang], &db);
+        assert!(out.contains(&format!("{} confirmed callers", hits.len())) && !out.contains("candidates (name"), "{out}");
+        for hit in hits {
+            assert!(out.contains(&format!("in {hit}\t")), "missing {hit}: {out}");
+        }
+    }
+    let out = query(&["callers", "inner"], &db);
+    assert!(out.contains("1 confirmed") && out.contains("in outer\t") && out.contains("in stranger  [ambiguous]"), "{out}");
+    assert!(query(&["callers", "stop"], &db).contains("0 confirmed"));
+}
+
+#[test]
+fn ts_and_swift_test_discovery_covers_common_runners() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    write_files(&dir, &[
+        ("src/a.test.ts", r#"function save() {}
+beforeEach(() => { save() })
+describe("group", () => {
+    it.each([1, 2])("each", () => { save() })
+    it.each`a|b`("table", () => { save() })
+    test.only("only", () => { save() })
+    test(`template
+      title`, () => { save() })
+    it("options", { timeout: 1 }, async () => { save() })
+    it(caseName, () => { save() })
+})
+test.describe("playwright group", () => { save() })
+"#),
+        ("src/Login.swift", "func login() {}\nclass LoginSpec: XCTestCase { func testLogin() { login() } }\nclass Helper { func testHelper() { login() } }"),
+    ]);
+    index(&dir, &db);
+    let out = query(&["tests", "save"], &db);
+    for title in ["it(each)", "it(table)", "test(only)", "test(template title)", "it(options)", "it(caseName)"] {
+        assert!(out.contains(title), "missing {title}: {out}");
+    }
+    assert!(out.contains("6 confirmed") && out.contains("2 calls/refs sit outside") && !out.contains("playwright"), "{out}");
+    let out = query(&["tests", "login"], &db);
+    assert!(out.contains("LoginSpec::testLogin") && !out.contains("testHelper"), "{out}");
+    assert!(query(&["search", "reachable:0"], &db).contains("not judged by reachable:0"));
 }

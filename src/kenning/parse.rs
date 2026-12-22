@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "languages.rs"]
+pub(crate) mod languages;
+
 // ─────────────────────────── indexer (syn) ───────────────────────────
 
 pub(crate) fn classify_vis(v: &syn::Visibility) -> u32 {
@@ -237,6 +240,7 @@ pub(crate) fn generic_bounds(g: &syn::Generics, imp: ImportLookup) -> HashMap<St
 }
 
 /// 1 呼び出し箇所。名前解決の材料として修飾 (`Type::` / `mod::`) も持つ。
+#[derive(Default)]
 pub(crate) struct RawCall {
     name: String,               // 呼び先の単純名 (path 末尾 / method 名)
     qualifier: Option<String>,  // path の末尾手前 seg (`Engine::new` の "Engine" / `Self`)。method 呼びは None
@@ -766,6 +770,7 @@ fn crate_key(s: &str) -> String {
 
 /// pass2 まで持ち越す 1 呼び出し箇所 (caller は確定、callee はこれから解決)。
 pub(crate) struct CallSite {
+    pub(crate) lang: u32,
     pub(crate) caller: EntityId,
     pub(crate) caller_container: String, // `Self::` 修飾を現在の impl 型に解決するため
     pub(crate) file: EntityId,
@@ -794,6 +799,8 @@ pub(crate) struct ImplEdge {
 /// pass1/pass2 をまたいで貯める累積器 (ファイル横断)。
 #[derive(Default)]
 pub(crate) struct Acc {
+    pub(crate) other_names: HashSet<String>, // TS / Swift の変更で再解決する名前
+    pub(crate) exports: Vec<(EntityId, languages::Export)>, // TS の re-export / 別名 export / default
     pub(crate) defs: HashMap<String, Vec<SymDef>>, // name → 定義群 (syn 解決用)
     pub(crate) pending: Vec<CallSite>,             // 未解決 call-site
     pub(crate) impls: Vec<ImplEdge>,               // impl Trait for Type edge
@@ -824,7 +831,9 @@ pub(crate) struct Ctx {
 /// 1 ファイルから取り出した facts (eid 未割当の中間表現)。parse した thread で行/列・sig・doc まで
 /// 確定させる — proc-macro2 の span-locations は thread-local なので、span を別 thread に持ち出せない。
 /// 挿入 (eid 採番) は main thread が walk 順どおりに行う (insert_file_facts)。
+#[derive(Default)]
 pub(crate) struct FileFacts {
+    pub(crate) exports: Vec<languages::Export>,
     pub(crate) loc: u32,
     pub(crate) hash: u32,
     pub(crate) syms: Vec<RawSym>,
@@ -849,6 +858,7 @@ pub(crate) struct FileFacts {
 }
 
 /// 1 定義 + その本体の呼び出し箇所。
+#[derive(Default)]
 pub(crate) struct RawSym {
     pub(crate) name: String,
     pub(crate) kind: u32,
@@ -1017,12 +1027,17 @@ pub(crate) fn record_symbol(
 /// facts を db に挿入して eid を採番する (main thread、walk 順)。SCIP があれば定義位置から
 /// グローバル symbol 文字列を引いて焼き込み、call-site は caller eid 付きで pass2 へ持ち越す。
 pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, root: &str, path_s: &str, facts: FileFacts) {
-    let crate_name = crate_of(path_s, &mut acc.crate_cache);
+    let lang = lang_of(Path::new(path_s));
+    let crate_name = match lang {
+        LANG_TS => "typescript".to_string(),
+        LANG_SWIFT => "swift".to_string(),
+        _ => crate_of(path_s, &mut acc.crate_cache),
+    };
     let file_eid = file_t
         .insert()
         .set("path", path_s)
         .set("crate_", crate_name.clone())
-        .set("lang", LANG_RUST)
+        .set("lang", lang)
         .set("loc", facts.loc)
         .set("hash", facts.hash)
         .set("gated_mods", facts.gated_mods.join(" ").as_str())
@@ -1031,12 +1046,15 @@ pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, ro
         .set("cfg_uses", facts.cfg_uses.join(" ").as_str())
         .commit()
         .unwrap();
+    acc.other_names.extend(facts.exports.iter().map(|e| e.exported.clone()));
+    acc.exports.extend(facts.exports.into_iter().map(|e| (file_eid, e)));
     let rel_path = rel_of(path_s, root);
-    acc.file_by_rel.insert(rel_path.clone(), file_eid);
+    if lang == LANG_RUST { acc.file_by_rel.insert(rel_path.clone(), file_eid); }
     for s in facts.syms {
         let symbol = acc
             .scip
             .as_ref()
+            .filter(|_| lang == LANG_RUST)
             .and_then(|sc| sc.symbol_at(&rel_path, s.line, s.col))
             .map(str::to_string)
             .unwrap_or_default();
@@ -1046,6 +1064,7 @@ pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, ro
         }
         let sym_eid = ins
             .set("name", s.name.as_str())
+            .set("lang", lang)
             .set("kind", s.kind)
             .set("vis", s.vis)
             .set("is_async", s.is_async as u32)
@@ -1073,7 +1092,11 @@ pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, ro
             .commit()
             .unwrap();
         // 名前解決の突き合わせ先として登録 (syn 用)。
-        acc.defs.entry(s.name).or_default().push(SymDef { eid: sym_eid, kind: s.kind, container: s.container.clone(), module: s.module, crate_: crate_name.clone(), ret: s.ret.clone(), impl_trait: s.impl_trait.clone(), impl_blanket: s.impl_blanket, file: file_eid, gated: s.gated, cond: s.cond, vis: s.vis });
+        if lang == LANG_RUST {
+            acc.defs.entry(s.name).or_default().push(SymDef { eid: sym_eid, kind: s.kind, container: s.container.clone(), module: s.module, crate_: crate_name.clone(), ret: s.ret.clone(), impl_trait: s.impl_trait.clone(), impl_blanket: s.impl_blanket, file: file_eid, gated: s.gated, cond: s.cond, vis: s.vis });
+        } else {
+            acc.other_names.insert(s.name);
+        }
         // SCIP symbol → 自 index の eid (call の正確解決に使う)。
         // **衝突したら 0 (曖昧) にする**: RA の symbol 文字列は test / example / bench の各ターゲットで
         // 同じになることがあり (enchudb には同名 `cleanup` が 108 個)、上書きすると
@@ -1088,6 +1111,7 @@ pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, ro
         // 呼び出し箇所は全 sym 確定後に解決するので pass2 へ持ち越す。
         for rc in s.calls {
             acc.pending.push(CallSite {
+                lang,
                 caller: sym_eid,
                 caller_container: s.container.clone(),
                 file: file_eid,
@@ -1109,6 +1133,7 @@ pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, ro
     // (「使われているか」に答える + `callers` に file:line で出す)。
     for rc in facts.item_calls {
         acc.pending.push(CallSite {
+            lang,
             caller: 0, // = 無し。do_insert_call が caller 列を set しない
             caller_container: String::new(),
             file: file_eid,
@@ -1523,6 +1548,7 @@ pub(crate) fn walk_item(it: &syn::Item, ctx: &mut Ctx, out: &mut FileFacts) {
 /// 名前解決の材料: 定義表 + 「repo の内側」とみなす出どころ (crate 名 / module 名 / crate・self・super)。
 /// 出どころが外 (`std` / 依存 crate) の型名・修飾は、同名の自前の定義と結び付けない。
 pub(crate) struct Resolver<'a> {
+    other: languages::Definitions,
     pub(crate) defs: &'a HashMap<String, Vec<SymDef>>,
     local_roots: HashSet<String>,
     /// どこからでも内側の出どころ (workspace の crate 名と `crate` / `self` / `super` / `Self`)。
@@ -1561,7 +1587,7 @@ fn target_root_file(path: &str) -> bool {
 impl<'a> Resolver<'a> {
     /// `rs_paths` = index 対象の .rs (module 名 = file 名 / mod.rs の dir 名を内側に数える)。
     /// `file_t` = index 済みの file 表 (crate 名 / path / 言語)。
-    pub(crate) fn new(defs: &'a HashMap<String, Vec<SymDef>>, file_t: &Table, fields: FieldTypes, for_all_traits: HashSet<String>) -> Self {
+    pub(crate) fn new(defs: &'a HashMap<String, Vec<SymDef>>, file_t: &Table, sym_t: &Table, export_t: &Table, fields: FieldTypes, for_all_traits: HashSet<String>) -> Self {
         let mut files: HashMap<EntityId, (String, String)> = HashMap::new();
         for e in file_t.where_eq("lang", LANG_RUST).find().unwrap_or_default() {
             let er = file_t.entity(e);
@@ -1635,7 +1661,7 @@ impl<'a> Resolver<'a> {
             }
         }
         let variants = fields.keys().filter_map(|(_, f)| f.split_once('.').map(|(v, _)| v.to_string())).collect();
-        Resolver { defs, local_roots, crate_roots, mod_crates, fields, files, traits, for_all_traits, types, gated_files, cond_region, cfg_ext_names, variants }
+        Resolver { other: languages::Definitions::load(file_t, sym_t, export_t), defs, local_roots, crate_roots, mod_crates, fields, files, traits, for_all_traits, types, gated_files, cond_region, cfg_ext_names, variants }
     }
     /// 呼び出し元 (file) から定義 `d` を確定先にしてよいか。cfg 付きの定義 / 条件付き module の中の定義は、
     /// 同じ file / 同じ条件付き module の中からの呼び出しだけ (外からは cfg 付きの re-export 越しに別の実体に
@@ -1852,6 +1878,7 @@ pub(crate) fn load_field_types(field_t: Option<&Table>) -> FieldTypes {
 
 /// 1 呼び出し箇所を定義表に突き合わせて (解決先 eid, 信頼度) を返す。推測はしない。
 pub(crate) fn resolve_call(cs: &CallSite, rz: &Resolver) -> (Option<EntityId>, u32) {
+    if cs.lang != LANG_RUST { return rz.other.resolve(cs); }
     let defs = rz.defs;
     let Some(all_cands) = defs.get(&cs.name) else {
         return (None, R_EXTERNAL); // 呼べる同名定義が index に無い = std / 依存 crate (解決不能)
@@ -2101,6 +2128,7 @@ fn recv_type_of(cs: &CallSite, rz: &Resolver) -> Option<(String, bool)> {
 fn free_fn_ret(cs: &CallSite, qualifier: &str, rz: &Resolver) -> Option<TyRef> {
     let r = &cs.recv;
     let probe = CallSite {
+        lang: LANG_RUST,
         caller: cs.caller,
         caller_container: cs.caller_container.clone(),
         file: cs.file,
@@ -2131,6 +2159,7 @@ pub(crate) fn do_insert_call(call_t: &Table, cs: &CallSite, target: Option<Entit
     let mut ins = call_t
         .insert()
         .set("callee", cs.name.as_str())
+        .set("lang", cs.lang)
         .set("res", res)
         .set("qual", cs.qualifier.as_deref().unwrap_or(""))
         .set("is_method", if cs.self_recv { M_SELF } else if cs.is_method { M_RECV } else { M_NONE })
@@ -2147,7 +2176,7 @@ pub(crate) fn do_insert_call(call_t: &Table, cs: &CallSite, target: Option<Entit
         ins = ins.set("caller", Value::Ref(cs.caller)); // 0 = item 直下 (関数の外) → 未 set
     }
     if let Some(eid) = target {
-        ins = ins.set("callee_sym", Value::Ref(eid));
+        ins = ins.set(if res == R_VALUE { "value_sym" } else { "callee_sym" }, Value::Ref(eid));
     }
     ins.commit().unwrap();
 }
@@ -2167,6 +2196,7 @@ pub(crate) fn build_defs_from_table(sym_t: &Table) -> HashMap<String, Vec<SymDef
     let mut defs: HashMap<String, Vec<SymDef>> = HashMap::new();
     for e in sym_t.all().find().unwrap() {
         let er = sym_t.entity(e);
+        if num(er.get("lang")) != LANG_RUST { continue; }
         defs.entry(txt(er.get("name"))).or_default().push(SymDef {
             eid: e,
             kind: num(er.get("kind")),
@@ -2213,7 +2243,7 @@ pub(crate) fn purge_file(sym_t: &Table, call_t: &Table, file_t: &Table, impl_t: 
 /// 1 ファイルを parse して file 行 + sym 行を挿入し、call-site を `acc.pending` へ持ち越す。
 /// parse 失敗なら false (呼び出し側で skip カウント)。
 pub(crate) fn index_one_file(file_t: &Table, sym_t: &Table, acc: &mut Acc, root: &str, path_s: &str, src: &str) -> bool {
-    let Some(facts) = extract_file(src) else { return false };
+    let Some(facts) = extract_source(Path::new(path_s), src) else { return false };
     insert_file_facts(file_t, sym_t, acc, root, path_s, facts);
     true
 }
@@ -2306,7 +2336,7 @@ pub(crate) fn file_imports(items: &[syn::Item]) -> HashMap<String, (String, Stri
 
 pub(crate) fn extract_file(src: &str) -> Option<FileFacts> {
     let file = syn::parse_file(src).ok()?;
-    let mut out = FileFacts { loc: src.lines().count() as u32, hash: hash_u32(src), syms: Vec::new(), impls: Vec::new(), item_calls: Vec::new(), fields: Vec::new(), gated_mods: Vec::new(), live_mods: Vec::new(), cond_mods: Vec::new(), mod_names: Vec::new(), cfg_uses: Vec::new() };
+    let mut out = FileFacts { exports: Vec::new(), loc: src.lines().count() as u32, hash: hash_u32(src), syms: Vec::new(), impls: Vec::new(), item_calls: Vec::new(), fields: Vec::new(), gated_mods: Vec::new(), live_mods: Vec::new(), cond_mods: Vec::new(), mod_names: Vec::new(), cfg_uses: Vec::new() };
     // file 冒頭の inner attribute (`#![cfg(test)]`) は file 全体に効く。per-file parse では親の
     // `#[cfg(test)] mod x;` が見えないので、これを見ないと test 専用 file の helper が
     // 「test でない symbol」として出てしまう (`tests <name>` と `search test:1` が取りこぼす)。
@@ -2325,7 +2355,17 @@ pub(crate) const PARSE_BATCH: usize = 512;
 /// `paths` を読んで parse し facts を返す (順序は `paths` と同じ)。parse は syn で tokio 725 files に
 /// 逐次 290ms / 12 thread 72ms。読めない・parse できない file は None。
 pub(crate) fn extract_parallel(paths: &[PathBuf]) -> Vec<Option<FileFacts>> {
-    par_map(paths, |p| std::fs::read_to_string(p).ok().and_then(|s| extract_file(&s)))
+    par_map(paths, |p| {
+        let src = if lang_of(p) == LANG_RUST { std::fs::read_to_string(p).ok()? } else { read_text_file(p)? };
+        extract_source(p, &src)
+    })
+}
+
+fn extract_source(path: &Path, src: &str) -> Option<FileFacts> {
+    match lang_of(path) {
+        LANG_RUST => extract_file(src),
+        lang => languages::extract(path, src, lang),
+    }
 }
 
 /// `items` を core 数で等分して scoped thread に撒き、結果を **入力順** で返す (出力の決定性は
@@ -2419,6 +2459,8 @@ pub(crate) fn walk_index_set(dir: &str) -> WalkSet {
 pub(crate) fn lang_of(path: &std::path::Path) -> u32 {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "rs" => LANG_RUST,
+        "ts" | "tsx" | "mts" | "cts" => LANG_TS,
+        "swift" => LANG_SWIFT,
         "md" | "markdown" => LANG_MD,
         "toml" => LANG_TOML,
         "yml" | "yaml" => LANG_YAML,

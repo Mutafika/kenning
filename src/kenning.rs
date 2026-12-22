@@ -32,7 +32,14 @@ pub(crate) const K_STRUCT: u32 = 2;
 pub(crate) const K_ENUM: u32 = 3;
 pub(crate) const K_TRAIT: u32 = 4;
 pub(crate) const K_CONST: u32 = 5;
-pub(crate) const KIND_NAMES: &[&str] = &["fn", "method", "struct", "enum", "trait", "const"];
+pub(crate) const K_CLASS: u32 = 6;
+pub(crate) const K_INTERFACE: u32 = 7;
+pub(crate) const K_TYPE: u32 = 8;
+pub(crate) const K_PROTOCOL: u32 = 9;
+pub(crate) const K_ACTOR: u32 = 10;
+pub(crate) const K_PROPERTY: u32 = 11;
+pub(crate) const K_EXTENSION: u32 = 12;
+pub(crate) const KIND_NAMES: &[&str] = &["fn", "method", "struct", "enum", "trait", "const", "class", "interface", "type", "protocol", "actor", "property", "extension"];
 
 pub(crate) const V_PUB: u32 = 0;
 pub(crate) const V_CRATE: u32 = 1;
@@ -52,6 +59,24 @@ pub(crate) const LANG_TOML: u32 = 2;
 pub(crate) const LANG_YAML: u32 = 3;
 /// container 抽出関数を持たない全テキスト。注釈なしで通す (形式追加が索引追加をブロックしない)。
 pub(crate) const LANG_TEXT: u32 = 4;
+pub(crate) const LANG_TS: u32 = 5;
+pub(crate) const LANG_SWIFT: u32 = 6;
+
+pub(crate) fn has_symbols(lang: u32) -> bool {
+    matches!(lang, LANG_RUST | LANG_TS | LANG_SWIFT)
+}
+
+pub(crate) fn code_lang(s: &str) -> u32 {
+    match s {
+        "rs" | "rust" => LANG_RUST,
+        "ts" | "tsx" | "typescript" => LANG_TS,
+        "swift" => LANG_SWIFT,
+        _ => {
+            eprintln!("# unknown language {s:?} (rust / ts / swift)");
+            std::process::exit(2);
+        }
+    }
+}
 
 /// text index に載せるファイルの上限 (bytes)。minified/生成物/データファイルの安全弁。
 /// 超えるものは索引せず grep 側に残す — `text` は query 時に本文を読むので、ここが速度の支配項。
@@ -81,7 +106,7 @@ pub(crate) const GENERATED_FILES: &[&str] = &[
 /// v5: file 表に非 Rust テキスト (md/toml/yml/…) も載せる — `text` の対象が .rs 限定でなくなった。
 // v6 (2026-08): enchudb 0.14.4 → 0.25.1。意味論は不変だが、旧 enchudb で作った db を一度焼き直して
 // growable lazy commit (実 disk 半減) と新 recovery に乗せるため bump (次クエリで自動 heal、repo あたり ~1s)。
-pub(crate) const INDEX_VER: u32 = 35; // 35: meta / dir 表を eid 空間の先頭に (毎クエリの鮮度確認の `all()` が O(表の位置) で、後ろに置いた 1 行の meta でも数十万セルを舐めていた) / 34: enchudb 0.30 (file version 13、列の cell を header から離して APFS で穴が実体化しない = db 3〜7 分の 1) / 33: sym.unsafety / sym.recv (search の unsafe: / self: facet、#5 / #6) / 32: bake 後に変わった file で定義された symbol への呼び出しを repo の外にしない (syn の規準で解く) / 31: `static` / `const` の宣言の型を受け手の手掛かりに (`static SEM: Semaphore` の `SEM.f()`) + crate の境目 (module 名は同じ crate からだけ内側、別 crate からは pub の型だけ) / 30: vocab 索引を語数の見積もりで予約 (#15、entity 数 × 16 だと disk の 2/3 が空の hash 索引) = 既存 db を自動で焼き直して縮める / 29: enum variant / tuple struct の field 型 (`match self { E::V(x) => x.f() }` / `self.0.f()` の受け手) / 28: `use .. as 別名` の別名で呼んだ call を元の名前で持つ (`tgt()` が `callers target` から漏れていた) + `use a::{self as aa}` / 27: 条件付きの定義も、外の実体と入れ替わらない (cfg 付きの use で外から持ってくる同名が無い) なら外から確定 (file.cfg_uses) / 26: `mod::f` の module を file の置き場所からも決める (crate 内で一意の時だけ) / 25: 修飾なしの同名自由関数は同じ file の定義 / 24: 自由関数の戻り値 / smart pointer 越しの受け手 (call.recv_ty = fn:<修飾>、recv_chain の w:<型>) / 23: item / impl を包むマクロの中の定義 + sym.impl_trait / impl_blanket / gated + file.gated_mods / 22: 受け手の連鎖 (field 表 / sym.ret_* / call.recv_chain) / 21: 受け手の型推定 (call.recv_ty / recv_fn / recv_try、res=typed) / 7: dir 表 / 8: node_modules 除外 / 9: macro 内 call / 10: 値渡し参照 / 11: 値参照を式全般へ + sym.trait_impl 列 / 12: 仮引数を束縛として除外 / 13: super::/crate::/self:: を module 相対として解決 / 19: 外部呼び出し (std/dep) を R_EXTERNAL に分離 / 20: 受け手不明の method 呼びを候補どまりに (誤確定の除去)
+pub(crate) const INDEX_VER: u32 = 38; // 38: TS の export 表 (default / barrel)、関数の中の定義の区別 (sym.module) / 37: TS / Swift のコールバック参照 (call.value_sym) / 36: TS/TSX・Swift の定義と呼び出し、sym.lang / call.lang / 35: meta / dir 表を eid 空間の先頭に (毎クエリの鮮度確認の `all()` が O(表の位置) で、後ろに置いた 1 行の meta でも数十万セルを舐めていた) / 34: enchudb 0.30 (file version 13、列の cell を header から離して APFS で穴が実体化しない = db 3〜7 分の 1) / 33: sym.unsafety / sym.recv (search の unsafe: / self: facet、#5 / #6) / 32: bake 後に変わった file で定義された symbol への呼び出しを repo の外にしない (syn の規準で解く) / 31: `static` / `const` の宣言の型を受け手の手掛かりに (`static SEM: Semaphore` の `SEM.f()`) + crate の境目 (module 名は同じ crate からだけ内側、別 crate からは pub の型だけ) / 30: vocab 索引を語数の見積もりで予約 (#15、entity 数 × 16 だと disk の 2/3 が空の hash 索引) = 既存 db を自動で焼き直して縮める / 29: enum variant / tuple struct の field 型 (`match self { E::V(x) => x.f() }` / `self.0.f()` の受け手) / 28: `use .. as 別名` の別名で呼んだ call を元の名前で持つ (`tgt()` が `callers target` から漏れていた) + `use a::{self as aa}` / 27: 条件付きの定義も、外の実体と入れ替わらない (cfg 付きの use で外から持ってくる同名が無い) なら外から確定 (file.cfg_uses) / 26: `mod::f` の module を file の置き場所からも決める (crate 内で一意の時だけ) / 25: 修飾なしの同名自由関数は同じ file の定義 / 24: 自由関数の戻り値 / smart pointer 越しの受け手 (call.recv_ty = fn:<修飾>、recv_chain の w:<型>) / 23: item / impl を包むマクロの中の定義 + sym.impl_trait / impl_blanket / gated + file.gated_mods / 22: 受け手の連鎖 (field 表 / sym.ret_* / call.recv_chain) / 21: 受け手の型推定 (call.recv_ty / recv_fn / recv_try、res=typed) / 7: dir 表 / 8: node_modules 除外 / 9: macro 内 call / 10: 値渡し参照 / 11: 値参照を式全般へ + sym.trait_impl 列 / 12: 仮引数を束縛として除外 / 13: super::/crate::/self:: を module 相対として解決 / 19: 外部呼び出し (std/dep) を R_EXTERNAL に分離 / 20: 受け手不明の method 呼びを候補どまりに (誤確定の除去)
 
 /// このプロセスで鮮度チェック済みか。parse_opts の auto 経路 (maybe_auto_update / auto-index) が
 /// 立てる。open_ro 側の warn_if_stale が同じ stat-walk を繰り返さないため — 非 Rust の大 dir を
@@ -140,6 +165,9 @@ pub(crate) const R_METHOD: u32 = 7;
 /// `x.f()` の受け手の型を**書いてある物だけ**から推定して確定した (引数 `x: T` / `let x: T` /
 /// `T { .. }` / `T::new()` が `-> Self`)。推定できない・同名の型が複数なら R_METHOD のまま。
 pub(crate) const R_TYPED: u32 = 8;
+// 対象の関数が未定義の値式。後から別ファイルに定義が追加された時の再解決用。
+// 検索結果と統計には含めないため RES_NAMES の範囲外に置く。
+pub(crate) const R_PENDING_VALUE: u32 = RES_NAMES.len() as u32;
 pub(crate) const RES_NAMES: &[&str] =
     &["unresolved", "unique", "qualified", "ambiguous", "value-ref", "macro-token", "external", "method-name", "typed"];
 
@@ -147,6 +175,10 @@ pub(crate) const RES_NAMES: &[&str] =
 pub(crate) const M_NONE: u32 = 0; // 関数 / path 呼び
 pub(crate) const M_RECV: u32 = 1; // x.f() — 受け手の型は不明
 pub(crate) const M_SELF: u32 = 2; // self.f() — 受け手は現在の impl 型
+
+pub(crate) fn active_call(call_t: &Table, c: EntityId) -> bool {
+    num(call_t.entity(c).get("res")) != R_PENDING_VALUE
+}
 
 /// call 表の解決内訳。`stats` と `bench` のヘッダで同じ数字を出すための共有集計。
 pub(crate) struct ResolveStats {
@@ -157,7 +189,7 @@ impl ResolveStats {
     pub fn of(call_t: &Table) -> Self {
         let counts: Vec<usize> =
             (0..RES_NAMES.len()).map(|r| call_t.where_eq("res", r as u32).count().unwrap_or(0)).collect();
-        ResolveStats { total: call_t.all().count().unwrap_or(0), counts }
+        ResolveStats { total: counts.iter().sum(), counts }
     }
     /// path の部分一致で絞った版。「repo のどの部分なら確定を信じてよいか」は
     /// 全体の率より知りたい事が多い (RA が解析しない test target だけ確定率が落ちる、等)。
@@ -171,9 +203,9 @@ impl ResolveStats {
                 _ => false,
             };
             if hit {
-                total += 1;
                 let r = num(e.get("res")) as usize;
                 if let Some(slot) = counts.get_mut(r) {
+                    total += 1;
                     *slot += 1;
                 }
             }
@@ -270,6 +302,7 @@ mod graph;
 mod bench;
 mod cache;
 mod changes;
+mod changed_tests;
 mod bake_diag;
 
 pub(crate) use parse::*;

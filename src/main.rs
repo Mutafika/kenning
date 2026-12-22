@@ -83,6 +83,7 @@ fn main() {
             kenning::run_bake(&dir);
         }
         Some("def") => kenning::cmd_def(&args[2..]),
+        Some("context") => kenning::cmd_context(&args[2..]),
         Some("read") => kenning::cmd_read(&args[2..]),
         Some("find") => kenning::cmd_find(&args[2..]),
         Some("text") => kenning::cmd_text(&args[2..]),
@@ -119,36 +120,39 @@ const USAGE: &str = concat!(
      Query output is `path:line<TAB>detail` = pass it straight to Read. stdout is data only; progress goes to stderr.\n\
      The db is derived from the repo root (~/.cache/kenning/, created and refreshed automatically). Manual: `--db P` / env KENNING_DB.\n\n\
      index (usually not needed — queries take care of it):\n  \
-     index  [dir] [db] [--db P] [--scip F]  full index of Rust sources (--scip for exact name resolution)\n  \
+     index  [dir] [db] [--db P] [--scip F]  index code and text (--scip for Rust)\n  \
      update <dir> [db] | update <db>  incremental re-index of changed files (dir defaults to the index root)\n  \
-     bake   [dir]                     run rust-analyzer scip and bake in precise facts\n  \
+     bake   [dir]                     Rust only: run rust-analyzer scip and bake in precise facts\n  \
      \u{0020}                              (free-memory gate + serialized lock, nothing resident)\n\n\
+     Rust / TypeScript (including TSX) / Swift. Narrow symbols with lang:rust, lang:ts or lang:swift.\n  \
      queries (common flags: --db <path> / --limit <n>. <name> may be Type::method):\n  \
      def <name> [container|path:S]    where a name is defined (exact, path:line)\n  \
-     read <name> [container] [crate:X] [path:S] [--all]  definition body (def + Read in one step). Narrow same-named ones or --all\n  \
-     read <path>:<line>               body of the item enclosing that line (non-Rust: the section under the heading)\n  \
+     context <name> [container] [crate:X] [path:S]  definition + callers + callees + tests (default --limit 5 per group)\n  \
+     read <name> [container] [crate:X] [path:S] [--all]  definition body. All read modes: --max-lines N (400 per body, 0 = unlimited)\n  \
+     read <path>:<line>               body of the item enclosing that line (documents: the section under the heading)\n  \
      read <path>:<from>-<to>          a line range (instead of sed -n 'A,Bp'); lists definitions / headings it spans\n  \
      read <file>#<heading>            under a md heading / toml [table] / yaml key\n  \
      find <substr>                    substring match on names (discovery, case-insensitive)\n  \
      text <term>... [-e] [--and] [--files] [path:S]  full-text search annotated with the enclosing fn (grep superset)\n  \
      \u{0020}                              several terms = OR / --and = all terms, -e regex, --files per-file counts\n  \
-     callers <name> [container] [crate:X] [path:S]  precise who-calls (confirmed ∪ unresolved candidates, with positions)\n  \
+     callers <name> [container] [crate:X] [path:S] [--audit]  callers + candidates, --audit checks remaining source matches\n  \
      callees <name> [container|path:S] what X calls (outgoing, mirror of callers)\n  \
      edges                            all cross-file call edges, aggregated TSV (from TAB to TAB count)\n  \
      refs <name> [container]          exact find-all-refs (needs a --scip index; includes read/write/type refs)\n  \
      impact <name> [container] [--confirmed-only]  transitive callers = what breaks if it changes (reverse BFS)\n  \
      \u{0020}                              follows pass-by-value refs (map(f)) by default — missing one is worse\n  \
      tests <name> [container]         tests that reach it = impact ∩ is_test (what to run)\n  \
+     tests --since <git ref>         tests for edited Rust functions including body changes and new files (e.g. HEAD)\n  \
      uncovered [facet...]             fn/methods no test reaches (e.g. uncovered unsafe:1)\n  \
      impls <trait|type>               go-to-implementation (trait↔type)\n  \
      across <name>                    across all repos: definitions/uses in every repo db + precise cross-repo refs\n  \
      path <from> <to>                 one call chain from→to (forward BFS)\n  \
      search <facet...>                faceted AND. e.g. kind:method vis:pub container:Engine\n  \
-     \u{0020}                              facet= name: kind: vis: async: test: crate: container: module: path:\n  \
+     \u{0020}                              facet= name: lang: kind: vis: async: test: crate: container: module: path:\n  \
      \u{0020}                                     attr: calls: callers: namecalls: traitimpl: reachable:\n  \
      \u{0020}                              reachable:0 = definitions no live root reaches = removable (whole dead clusters)\n  \
      outline <path|dir>               symbols / headings of a file; for a dir, a map of its files (suffix match ok)\n  \
-     changes [--since <git ref|token> | --cursor <name>] [--json] [--all]  semantic diff (broken refs /\n  \
+     changes [--since <git ref|token> | --cursor <name>] [--json] [--all]  Rust semantic diff (broken refs /\n  \
      \u{0020}                              signature changes / newly dead / revived). `--since HEAD` = pre-commit check\n  \
      stats [path:<substr>]            size and resolution breakdown (in-repo confirmed rate; path: per dir)\n  \
      cache  [ls|prune] [--older-than D] [--dry-run]  inventory / clean up auto dbs (root gone, old versions)\n  \

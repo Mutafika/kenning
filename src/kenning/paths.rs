@@ -20,7 +20,7 @@ pub(crate) fn hash_u32(s: &str) -> u32 {
 /// root 側の古い中身を返していた (AreYouYNG で再現、sinfo-stack の session からの報告)。
 const ROOT_MARKERS: [&str; 3] = [".sinfo-place.json", ".sinfo", ".git"];
 
-/// repo root を推定: 最寄りの境界 (ROOT_MARKERS のどれか) を持つ祖先、無ければ最上位の `Cargo.toml` を
+/// repo root を推定: 最寄りの境界 (ROOT_MARKERS のどれか) を持つ祖先、無ければ最上位のプロジェクト manifest を
 /// 持つ祖先。どちらも無ければ None (= 誤爆防止で自動 index しない)。儀式ゼロ (P-A) の要。
 /// `$HOME` は根にしない (→ [`repo_root_below_home`])。
 pub(crate) fn repo_root_of(dir: &str) -> Option<std::path::PathBuf> {
@@ -35,7 +35,7 @@ pub(crate) fn repo_root_of(dir: &str) -> Option<std::path::PathBuf> {
 /// ホーム全体を索引したい場面は無く、dotfiles の `~/.git` にも同じく効く。
 pub(crate) fn repo_root_below_home(dir: &str, home: Option<&Path>) -> Option<std::path::PathBuf> {
     let start = std::fs::canonicalize(dir).ok()?;
-    let mut topmost_cargo: Option<std::path::PathBuf> = None;
+    let mut manifest_root: Option<std::path::PathBuf> = None;
     let mut cur = Some(start.as_path());
     while let Some(p) = cur {
         if home == Some(p) {
@@ -44,12 +44,12 @@ pub(crate) fn repo_root_below_home(dir: &str, home: Option<&Path>) -> Option<std
         if ROOT_MARKERS.iter().any(|m| p.join(m).exists()) {
             return Some(p.to_path_buf()); // 最寄りの境界 (作業場所 / sinfo project / git repo) が最優先
         }
-        if p.join("Cargo.toml").exists() {
-            topmost_cargo = Some(p.to_path_buf()); // 上へ行くほど上書き = 最上位が残る
+        if ["Cargo.toml", "Package.swift", "package.json", "tsconfig.json"].iter().any(|m| p.join(m).is_file()) {
+            manifest_root = Some(p.to_path_buf()); // 上へ行くほど上書き = 最上位が残る
         }
         cur = p.parent();
     }
-    topmost_cargo
+    manifest_root
 }
 
 /// dir を絶対パスへ正規化 (解決できなければそのまま)。index/update の入口で必ず通す —

@@ -70,7 +70,11 @@ pub(crate) fn fmt_sym(sym_t: &Table, paths: &HashMap<EntityId, String>, eid: Ent
     let container = txt(er.get("container"));
     let qual = if container.is_empty() { name } else { format!("{container}::{name}") };
     let kind = kind_name(num(er.get("kind")));
-    let vis = vis_name(num(er.get("vis")));
+    let vis = match (num(er.get("lang")), num(er.get("vis"))) {
+        (LANG_SWIFT, V_CRATE) => "internal",
+        (LANG_TS, V_PRIV) if container.is_empty() => "local",
+        (_, v) => vis_name(v),
+    };
     let asy = if num(er.get("is_async")) == 1 { "async " } else { "" };
     let tst = if num(er.get("is_test")) == 1 { "  #test" } else { "" };
     let crate_ = txt(er.get("crate_"));
@@ -167,6 +171,17 @@ pub(crate) fn omitted(total: usize, limit: usize) -> String {
     format!("… (+{} omitted — all {total} with `--limit {total}` or `--limit 0`)", total.saturating_sub(limit))
 }
 
+/// コマンド固有の値付きオプション。値の欠落や二重指定を検索語として処理しない。
+pub(crate) fn take_option(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == flag)?;
+    if args.get(i + 1).is_none_or(|v| v.is_empty() || v.starts_with('-')) || args[i + 1..].iter().any(|a| a == flag) {
+        eprintln!("# {flag} requires exactly one value");
+        std::process::exit(2);
+    }
+    args.remove(i);
+    Some(args.remove(i))
+}
+
 /// `--db <path>` / `--limit <n>` を抜き取り、残りを位置引数として返す。
 /// db 未指定なら cwd の repo root から自動導出し、無ければ auto-index・古ければ auto-update まで
 /// ここで済ませる (儀式ゼロ: クエリ側は db 管理を考えない)。KENNING_NO_AUTO=1 で魔法を全部止める。
@@ -176,15 +191,19 @@ pub(crate) struct Opts {
     pub(crate) pos: Vec<String>,
 }
 pub(crate) fn parse_opts(args: &[String]) -> Opts {
+    parse_opts_with_limit(args, 50)
+}
+
+pub(crate) fn parse_opts_with_limit(args: &[String], default_limit: usize) -> Opts {
     let mut db = std::env::var("KENNING_DB").ok().filter(|s| !s.is_empty());
-    let mut limit = 50usize;
+    let mut limit = default_limit;
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--db" => { i += 1; if let Some(v) = args.get(i) { db = Some(v.clone()); } }
             // `--limit 0` = 上限なし (慣習。0 件表示にすると「全部出す」つもりの指定が黙って空になる)
-            "--limit" => { i += 1; if let Some(v) = args.get(i) { limit = match v.parse() { Ok(0) => usize::MAX, Ok(n) => n, Err(_) => 50 }; } }
+            "--limit" => { i += 1; if let Some(v) = args.get(i) { limit = match v.parse() { Ok(0) => usize::MAX, Ok(n) => n, Err(_) => default_limit }; } }
             // `-x` を黙って位置引数 (= 検索語 / 名前) にすると、typo した flag が「効いたように見えて
             // 効いていない」結果を返す (search は未知 facet を警告するのにここだけ素通りだった)。
             other if other.starts_with('-') && other.len() > 1 && !other[1..].starts_with(|c: char| c.is_ascii_digit()) => {
@@ -200,7 +219,7 @@ pub(crate) fn parse_opts(args: &[String]) -> Opts {
         Some(d) => (d, None),
         None => {
             let Some(root) = repo_root_of(".") else {
-                eprintln!("# repo root not found (no .git / .sinfo / Cargo.toml between cwd and $HOME; $HOME itself is never a root).");
+                eprintln!("# repo root not found (no .git / .sinfo / project manifest between cwd and $HOME; $HOME itself is never a root).");
                 eprintln!("# run inside a repo, or pass --db <path> / env KENNING_DB.");
                 std::process::exit(2);
             };
@@ -344,7 +363,7 @@ pub fn cmd_def(args: &[String]) {
     let mut facets = vec![format!("name:{name}")];
     for a in &o.pos[1..] {
         facets.push(match a.split_once(':') {
-            Some(("crate" | "path" | "container", _)) => a.clone(),
+            Some(("crate" | "path" | "container" | "lang", _)) => a.clone(),
             _ => format!("container:{a}"),
         });
     }
@@ -363,24 +382,35 @@ pub fn cmd_def(args: &[String]) {
 /// line..end_line + 直上の doc/attr 行 (query 時に上へ拡張)。
 pub fn cmd_read(args: &[String]) {
     let all = args.iter().any(|a| a == "--all");
-    let rest: Vec<String> = args.iter().filter(|a| *a != "--all").cloned().collect();
+    let mut rest: Vec<String> = args.iter().filter(|a| *a != "--all").cloned().collect();
+    let max_lines = match take_option(&mut rest, "--max-lines") {
+        None => READ_MAX_LINES,
+        Some(n) => match n.parse::<usize>() {
+            Ok(0) => usize::MAX,
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("# --max-lines requires a non-negative integer (0 = unlimited)");
+                std::process::exit(2);
+            }
+        },
+    };
     let o = parse_opts(&rest);
     let Some(first) = o.pos.first() else {
-        eprintln!("usage: kenning read <name> [container] [crate:X] [path:S] [--all] | read <path>:<line> | read <path>:<from>-<to> | read <file>#<heading>  [--db P]");
+        eprintln!("usage: kenning read <name> [container] [crate:X] [path:S] [--all] | read <path>:<line> | read <path>:<from>-<to> | read <file>#<heading>  [--max-lines N] [--db P]");
         return;
     };
     if let Some((p, a, b)) = split_path_range(first) {
-        run_read_range(&o.db, p, a, b);
+        run_read_range(&o.db, p, a, b, max_lines);
         return;
     }
     if let Some((p, l)) = split_path_line(first) {
-        run_read_at(&o.db, p, l);
+        run_read_at(&o.db, p, l, max_lines);
         return;
     }
     if let Some((p, h)) = first.split_once('#')
         && looks_like_path(p)
     {
-        run_read_section(&o.db, p, h);
+        run_read_section(&o.db, p, h, max_lines);
         return;
     }
     // `read <path>` (行も見出しも無し) = file 全体は Read tool の仕事。「定義が無い」+ 近い symbol 名を
@@ -390,7 +420,7 @@ pub fn cmd_read(args: &[String]) {
         run_outline(&o.db, first, o.limit);
         return;
     }
-    run_read(&o.db, first, &Narrow::parse(&o.pos[1..]), all, o.limit);
+    run_read(&o.db, first, &Narrow::parse(&o.pos[1..]), all, o.limit, max_lines);
 }
 
 /// 同名定義の絞り込み `[container] [crate:X] [path:S]` (read / callers 共通)。自由関数は container が
@@ -400,6 +430,7 @@ pub(crate) struct Narrow<'a> {
     container: Option<&'a str>,
     crate_f: Option<&'a str>,
     path_f: Option<&'a str>,
+    lang: Option<&'a str>,
 }
 
 impl<'a> Narrow<'a> {
@@ -409,6 +440,7 @@ impl<'a> Narrow<'a> {
             match a.split_once(':') {
                 Some(("crate", v)) => n.crate_f = Some(v),
                 Some(("path", v)) => n.path_f = Some(v),
+                Some(("lang", v)) => n.lang = Some(v),
                 Some(("container", v)) => n.container = Some(v),
                 _ if n.container.is_none() => n.container = Some(a.as_str()),
                 _ => eprintln!("# ignored: {a} (only one container; narrow further with crate: / path:)"),
@@ -420,6 +452,9 @@ impl<'a> Narrow<'a> {
     /// 名前 (修飾名も可) に一致し、絞り込みを満たす定義。
     pub(crate) fn defs(&self, sym_t: &Table, paths: &HashMap<EntityId, String>, name: &str) -> Vec<EntityId> {
         let mut defs = defs_of(sym_t, name, self.container);
+        if let Some(lang) = self.lang.map(code_lang) {
+            defs.retain(|&e| num(sym_t.entity(e).get("lang")) == lang);
+        }
         if let Some(c) = self.crate_f {
             defs.retain(|&e| txt(sym_t.entity(e).get("crate_")) == c);
         }
@@ -431,7 +466,7 @@ impl<'a> Narrow<'a> {
 
     /// 「(container=X, path~S)」形の注記 (絞り込みが無ければ空)。
     pub(crate) fn describe(&self) -> String {
-        let filt: Vec<String> = [self.container.map(|c| format!("container={c}")), self.crate_f.map(|c| format!("crate={c}")), self.path_f.map(|p| format!("path~{p}"))]
+        let filt: Vec<String> = [self.container.map(|c| format!("container={c}")), self.crate_f.map(|c| format!("crate={c}")), self.path_f.map(|p| format!("path~{p}")), self.lang.map(|l| format!("lang={l}"))]
             .into_iter()
             .flatten()
             .collect();
@@ -440,7 +475,7 @@ impl<'a> Narrow<'a> {
 
     /// container 以外の絞り込みがあるか (あれば同名が複数でも要約表にせず、絞った結果を出す)。
     pub(crate) fn is_set(&self) -> bool {
-        self.container.is_some() || self.crate_f.is_some() || self.path_f.is_some()
+        self.container.is_some() || self.crate_f.is_some() || self.path_f.is_some() || self.lang.is_some()
     }
 }
 
@@ -478,7 +513,7 @@ pub(crate) fn find_file(file_t: &Table, paths: &HashMap<EntityId, String>, arg: 
 }
 
 /// sym の本体を `path:line<TAB>詳細` の見出し + 行番号付きで出す (read の中核)。
-pub(crate) fn print_sym_body(sym_t: &Table, paths: &HashMap<EntityId, String>, eid: EntityId) {
+pub(crate) fn print_sym_body(sym_t: &Table, paths: &HashMap<EntityId, String>, eid: EntityId, max_lines: usize) {
     let er = sym_t.entity(eid);
     let path = paths.get(&ref_of(er.get("file"))).cloned().unwrap_or_default();
     let start = num(er.get("line")) as usize;
@@ -490,19 +525,19 @@ pub(crate) fn print_sym_body(sym_t: &Table, paths: &HashMap<EntityId, String>, e
     };
     let lines: Vec<&str> = src.lines().collect();
     let s = extend_up(&lines, start);
-    print_lines(&path, &lines, s, end);
+    print_lines(&path, &lines, s, end, max_lines);
 }
 
-/// lines[s..=e] (1-indexed) を行番号付きで出す。長大なら READ_MAX_LINES で打ち切って続きの Read を案内。
-pub(crate) fn print_lines(path: &str, lines: &[&str], s: usize, e: usize) {
+/// lines[s..=e] (1-indexed) を行番号付きで出す。長大なら max_lines で打ち切って続きの Read を案内。
+pub(crate) fn print_lines(path: &str, lines: &[&str], s: usize, e: usize, max_lines: usize) {
     let e = e.min(lines.len());
-    let shown_end = e.min(s + READ_MAX_LINES - 1);
+    let shown_end = e.min(s.saturating_add(max_lines - 1));
     for (i, l) in lines.iter().enumerate().take(shown_end).skip(s.saturating_sub(1)) {
         println!("{:>5}\t{l}", i + 1);
     }
     if shown_end < e {
         // 続きも kenning で読める (範囲 read があるので Read tool に投げ直さなくていい)。
-        println!("# … long item, cut at {READ_MAX_LINES} lines (+{} more). Continue: `read {path}:{}-{e}`", e - shown_end, shown_end + 1);
+        println!("# … long item, cut at {max_lines} lines (+{} more). Continue: `read {path}:{}-{e}`", e - shown_end, shown_end + 1);
     }
 }
 
@@ -510,7 +545,7 @@ pub(crate) fn print_lines(path: &str, lines: &[&str], s: usize, e: usize) {
 /// 隣接する複数 item をまとめて見たい時に `read <path>:<line>` (1 item) では足りないので置いた。
 /// ただの切り出しなら sed と同じなので、**範囲が跨ぐ定義 / 見出しを頭に列挙**する
 /// (「今どこを読んでいるか」が 1 行で分かる = 追いの outline を 1 回消す)。
-pub(crate) fn run_read_range(db_path: &str, path_arg: &str, from: usize, to: usize) {
+pub(crate) fn run_read_range(db_path: &str, path_arg: &str, from: usize, to: usize, max_lines: usize) {
     let Some(db) = open_ro(db_path) else { return };
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
@@ -532,7 +567,7 @@ pub(crate) fn run_read_range(db_path: &str, path_arg: &str, from: usize, to: usi
     }
     let to = to.min(lines.len());
     // 範囲が触れる物の列挙: Rust は定義 (行が重なる sym)、非 Rust は見出し (範囲内で始まる物 + 頭を囲む物)。
-    let covered: Vec<String> = if lang == LANG_RUST {
+    let covered: Vec<String> = if has_symbols(lang) {
         let mut v: Vec<(usize, String)> = sym_t
             .all()
             .where_ref("file", fe)
@@ -564,11 +599,11 @@ pub(crate) fn run_read_range(db_path: &str, path_arg: &str, from: usize, to: usi
         k => format!(" — {}, …+{}", covered[..6].join(", "), k - 6),
     };
     println!("{path}:{from}	{n} lines ({from}-{to}){what}");
-    print_lines(&path, &lines, from, to);
+    print_lines(&path, &lines, from, to, max_lines);
 }
 
 /// `read <path>:<line>` — その行を囲む item (Rust) / 見出し配下 (非 Rust)。囲む物が無ければ前後 20 行。
-pub(crate) fn run_read_at(db_path: &str, path_arg: &str, line: usize) {
+pub(crate) fn run_read_at(db_path: &str, path_arg: &str, line: usize, max_lines: usize) {
     let Some(db) = open_ro(db_path) else { return };
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
@@ -579,7 +614,7 @@ pub(crate) fn run_read_at(db_path: &str, path_arg: &str, line: usize) {
     };
     let path = paths[&fe].clone();
     let lang = num(file_t.entity(fe).get("lang"));
-    if lang == LANG_RUST {
+    if has_symbols(lang) {
         // 囲む item = line <= L <= end_line を満たす中で開始行が最大のもの (impl 内 method なら method)
         let best = sym_t
             .all()
@@ -594,7 +629,7 @@ pub(crate) fn run_read_at(db_path: &str, path_arg: &str, line: usize) {
             })
             .max_by_key(|&e| num(sym_t.entity(e).get("line")));
         if let Some(e) = best {
-            print_sym_body(&sym_t, &paths, e);
+            print_sym_body(&sym_t, &paths, e, max_lines);
             return;
         }
     }
@@ -603,22 +638,22 @@ pub(crate) fn run_read_at(db_path: &str, path_arg: &str, line: usize) {
         return;
     };
     let lines: Vec<&str> = src.lines().collect();
-    if lang != LANG_RUST {
+    if !has_symbols(lang) {
         let containers = text_containers(lang, &src);
         let idx = containers.partition_point(|(l, _)| (*l as usize) <= line);
         if idx > 0 {
             let (s, e) = section_range(&containers, idx - 1, lang, lines.len());
             println!("{path}:{s}\t(in {})", containers[idx - 1].1);
-            print_lines(&path, &lines, s, e);
+            print_lines(&path, &lines, s, e, max_lines);
             return;
         }
     }
     println!("# no enclosing definition at {path}:{line} → showing ±20 lines");
-    print_lines(&path, &lines, line.saturating_sub(20).max(1), line + 20);
+    print_lines(&path, &lines, line.saturating_sub(20).max(1), line.saturating_add(20), max_lines);
 }
 
 /// `read <file>#<見出し>` — 見出し (toml は [table]、yaml はキー) 配下を出す。部分一致・大小無視。複数なら一覧。
-pub(crate) fn run_read_section(db_path: &str, path_arg: &str, heading: &str) {
+pub(crate) fn run_read_section(db_path: &str, path_arg: &str, heading: &str, max_lines: usize) {
     let Some(db) = open_ro(db_path) else { return };
     let file_t = db.get_table("file").unwrap();
     let paths = file_paths(&file_t);
@@ -651,7 +686,7 @@ pub(crate) fn run_read_section(db_path: &str, path_arg: &str, heading: &str) {
             let lines: Vec<&str> = src.lines().collect();
             let (s, e) = section_range(&containers, *i, lang, lines.len());
             println!("{path}:{s}\t{}", containers[*i].1);
-            print_lines(&path, &lines, s, e);
+            print_lines(&path, &lines, s, e, max_lines);
         }
         many => {
             println!("# \"{heading}\" matches {} headings. Narrow it or use `read {path_arg}:<line>`:", many.len());
@@ -686,7 +721,7 @@ pub(crate) fn section_range(containers: &[(u32, String)], i: usize, lang: u32, n
 /// 一度に出す本体の上限行数。超える item は頭からここまで + 続きの Read 案内 (暴発防止)。
 pub(crate) const READ_MAX_LINES: usize = 400;
 
-pub(crate) fn run_read(db_path: &str, name: &str, narrow: &Narrow, all: bool, limit: usize) {
+pub(crate) fn run_read(db_path: &str, name: &str, narrow: &Narrow, all: bool, limit: usize, max_lines: usize) {
     let Some(db) = open_ro(db_path) else { return };
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
@@ -710,7 +745,7 @@ pub(crate) fn run_read(db_path: &str, name: &str, narrow: &Narrow, all: bool, li
         if i > 0 {
             println!();
         }
-        print_sym_body(&sym_t, &paths, e);
+        print_sym_body(&sym_t, &paths, e, max_lines);
     }
 }
 
@@ -728,12 +763,17 @@ pub fn cmd_find(args: &[String]) {
     let Some(db) = open_ro(&o.db) else { return };
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
-    let paths = file_paths(&file_t);
+    let mut paths = file_paths(&file_t);
+    let lang = o.pos[1..].iter().find_map(|a| a.strip_prefix("lang:")).map(code_lang);
+    if let Some(l) = lang {
+        paths.retain(|&e, _| num(file_t.entity(e).get("lang")) == l);
+    }
     let hits: Vec<EntityId> = sym_t
         .all()
         .find()
         .unwrap()
         .into_iter()
+        .filter(|&e| lang.is_none_or(|l| num(sym_t.entity(e).get("lang")) == l))
         .filter(|&e| txt(sym_t.entity(e).get("name")).to_lowercase().contains(&needle))
         .collect();
     println!("# {} symbols  [name ~ \"{needle}\"]", hits.len());
@@ -821,9 +861,10 @@ pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &HashMap<EntityI
                     applied.push(format!("container={c}"));
                 }
             }
+            "lang" => { q = q.where_eq("lang", code_lang(v)); applied.push(format!("lang={v}")); }
             "kind" => match kind_code(v) {
                 Some(c) => { q = q.where_eq("kind", c); applied.push(format!("kind={v}")); }
-                None => eprintln!("# ignored: unknown kind \"{v}\" (fn/method/struct/enum/trait/const)"),
+                None => eprintln!("# ignored: unknown kind \"{v}\" (fn/method/struct/enum/trait/const/class/interface/type/protocol/actor/property/extension)"),
             },
             "vis" => match vis_code(v) {
                 Some(c) => { q = q.where_eq("vis", c); applied.push(format!("vis={v}")); }
@@ -874,7 +915,7 @@ pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &HashMap<EntityI
                 }
                 Err(_) => eprintln!("# ignored: {k}:\"{v}\" must be a number (e.g. {k}:0)"),
             },
-            _ => eprintln!("# ignored: unknown facet key \"{k}\" (name/kind/vis/async/test/unsafe/self/crate/container/module/calls/path/reachable/reaches/reachable-from/callers/namecalls/attr/traitimpl)"),
+            _ => eprintln!("# ignored: unknown facet key \"{k}\" (name/lang/kind/vis/async/test/unsafe/self/crate/container/module/calls/path/reachable/reaches/reachable-from/callers/namecalls/attr/traitimpl)"),
         }
     }
     let mut hits = q.find().unwrap();
@@ -893,7 +934,7 @@ pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &HashMap<EntityI
     let mut dead_set: HashSet<EntityId> = HashSet::new();
     if let Some(want) = want_reachable {
         dead_set = dead_by_elimination(call_t, sym_t);
-        hits.retain(|e| dead_set.contains(e) != want);
+        hits.retain(|e| num(sym_t.entity(*e).get("lang")) == LANG_RUST && dead_set.contains(e) != want);
     }
     // 被呼び出し数で絞る。列は自動 index 済みなので 1 sym あたり等値 count の 2 発で済む
     // (全 call を舐めない)。267 sym の repo で数 ms。
@@ -906,7 +947,12 @@ pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &HashMap<EntityI
             }
             if let Some(n) = want_namecalls {
                 let name = txt(sym_t.entity(e).get("name"));
-                if call_t.where_eq("callee", name.as_str()).count().unwrap_or(0) != n {
+                let lang = num(sym_t.entity(e).get("lang"));
+                let matches = call_t.where_eq("callee", name.as_str()).where_eq("lang", lang);
+                let count = if lang == LANG_RUST { matches.count().unwrap_or(0) } else {
+                    matches.find().unwrap_or_default().into_iter().filter(|&c| active_call(call_t, c)).count()
+                };
+                if count != n {
                     return false;
                 }
             }
@@ -935,6 +981,7 @@ pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &HashMap<EntityI
             .find()
             .unwrap()
             .into_iter()
+            .filter(|&c| active_call(call_t, c))
             .filter_map(|c| caller_of(call_t, c))
             .collect();
         hits.retain(|e| callers.contains(e));
@@ -966,6 +1013,9 @@ pub(crate) fn run_search_opt(db_path: &str, facets: &[String], limit: usize, wit
     if zero_query {
         println!("# uncalled = within this index only. pub items may be called from other crates, trait impl methods dynamically (test:0 excludes #[test])");
         println!("# const / struct / enum have no call edges, so they are always 0 → combine with `kind:fn` / `kind:method`");
+        if sym_t.where_eq("lang", LANG_TS).count().unwrap() + sym_t.where_eq("lang", LANG_SWIFT).count().unwrap() > 0 {
+            println!("# TypeScript / Swift symbols are not judged by reachable:0 (Rust only) — 0 here does not mean \"no unused code\"");
+        }
     }
     // name 等値で 0 件 = typo の可能性 → callers と同じ救済 (`def` の主な失敗はこれ)。
     // 他 facet で 0 になった場合は名前自体は在るので黙る (嘘の「無い」を出さない)。
@@ -980,15 +1030,61 @@ pub(crate) fn run_search_opt(db_path: &str, facets: &[String], limit: usize, wit
 
 /// `callers <name> [container]` — 精密 who-calls (名前解決した callee_sym の eid 逆引き)。
 pub fn cmd_callers(args: &[String]) {
-    let o = parse_opts(args);
+    let audit = args.iter().any(|s| s == "--audit");
+    let rest = args.iter().filter(|s| *s != "--audit").cloned().collect::<Vec<_>>();
+    let o = parse_opts(&rest);
     let Some(name) = o.pos.first() else {
-        eprintln!("usage: kenning callers <name> [container] [crate:X] [path:S] [--db P] [--limit N]");
+        eprintln!("usage: kenning callers <name> [container] [crate:X] [path:S] [--audit] [--db P] [--limit N]");
         return;
     };
-    run_callers(&o.db, name, &Narrow::parse(&o.pos[1..]), o.limit);
+    run_callers(&o.db, name, &Narrow::parse(&o.pos[1..]), o.limit, audit);
 }
 
-pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usize) {
+/// 索引が説明できない単語一致を別枠に残す。行単位なので同じ名前が 1 行に
+/// 複数あれば、片方が call でも省かない。文字列・コメントはグラフに流さない。
+fn audit_callers(bare: &str, langs: &HashSet<u32>, paths: &HashMap<EntityId, String>, covered: &HashSet<(EntityId, u32)>, limit: usize) {
+    if bare.is_empty() { return; }
+    let word = |c: char| c == '_' || c.is_alphanumeric();
+    let left = if bare.starts_with(word) { r"\b" } else { "" };
+    let right = if bare.ends_with(word) { r"\b" } else { "" };
+    let Ok(re) = regex::Regex::new(&format!("{left}{}{right}", regex::escape(bare))) else {
+        eprintln!("# audit skipped: search term too long");
+        return;
+    };
+    let mut files: Vec<_> = paths.iter().filter(|(_, p)| {
+        let lang = lang_of(Path::new(p));
+        has_symbols(lang) && (langs.is_empty() || langs.contains(&lang))
+    }).collect();
+    files.sort_by_key(|(_, path)| *path);
+    let mut unreadable = 0;
+    let mut hits = 0;
+    let mut review = 0;
+    let mut rows = Vec::new();
+    for (&file, path) in files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            unreadable += 1;
+            continue;
+        };
+        if !src.contains(bare) { continue; }
+        for (i, line) in src.lines().enumerate() {
+            let mut matches = re.find_iter(line);
+            if matches.next().is_none() { continue; }
+            hits += 1;
+            let ln = i as u32 + 1;
+            if covered.contains(&(file, ln)) && matches.next().is_none() { continue; }
+            review += 1;
+            if rows.len() < limit {
+                rows.push(format!("    {path}:{ln}\t[text] {}", trim_src(line)));
+            }
+        }
+    }
+    println!("# audit `{bare}`: {hits} matching source lines, {review} to review (includes declarations, comments and repeated names)");
+    for row in rows { println!("{row}"); }
+    if review > limit { println!("    {}", omitted(review, limit)); }
+    if unreadable > 0 { println!("# audit incomplete: {unreadable} unreadable files"); }
+}
+
+pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usize, audit: bool) {
     let Some(db) = open_ro(db_path) else { return };
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
@@ -998,10 +1094,29 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
     let defs = narrow.defs(&sym_t, &paths, name);
     // 修飾名で来た時は call 側 (callee は bare name) を bare で数える。
     let bare = split_qualified(name).0;
-    let name_total = call_t.where_eq("callee", bare).count().unwrap();
+    // 候補や「別の同名定義」の集計にも、絞り込んだ定義の言語だけを使う。
+    let mut langs: HashSet<_> = defs.iter().map(|&e| num(sym_t.entity(e).get("lang"))).collect();
+    if let Some(lang) = narrow.lang { langs.insert(code_lang(lang)); }
+    let mut name_matches = call_t.where_eq("callee", bare).find().unwrap();
+    name_matches.retain(|&c| active_call(&call_t, c) && (langs.is_empty() || langs.contains(&num(call_t.entity(c).get("lang")))));
+    // default import や改名つき re-export の呼び出しは、手元の名前で記録されている。
+    if langs.contains(&LANG_TS) {
+        let known: HashSet<EntityId> = name_matches.iter().copied().collect();
+        name_matches.extend(defs.iter().flat_map(|&d| calls_targeting(&call_t, d)).filter(|c| !known.contains(c)));
+    }
+    let name_total = name_matches.len();
+    let audit_text = || {
+        if !audit { return; }
+        let covered = name_matches.iter().filter(|_| !defs.is_empty()).map(|&c| {
+            let e = call_t.entity(c);
+            (ref_of(e.get("file")), num(e.get("line")))
+        }).collect();
+        audit_callers(bare, &langs, &paths, &covered, limit);
+    };
     if defs.is_empty() {
         println!("# \"{name}\" is not defined in the index{}. Call sites with this name = {name_total} (external/unresolved)", narrow.describe());
         suggest_similar(&sym_t, &paths, name);
+        audit_text();
         return;
     }
 
@@ -1032,11 +1147,10 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
         if unresolved > 0 {
             println!("# {precise_sum} of {name_total} call sites with this name confirmed. The other {unresolved} are unresolved candidates (narrow to see positions).");
         }
+        audit_text();
         return;
     }
 
-    // 名前一致する全 call を 1 度引く (確実/候補の切り分けに使う)。
-    let name_matches = call_t.where_eq("callee", bare).find().unwrap();
     // callee ident をラベル整形するクロージャ (caller sym → "Container::name")。
     let caller_label = |c: EntityId| -> (String, u32, String) {
         let er = call_t.entity(c);
@@ -1048,6 +1162,8 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
     };
 
     let mut src = SrcLines::new(); // 呼び出し行の本文 (「どう呼ばれてるか」を read-back なしで)
+    let rust_only = langs.len() == 1 && langs.contains(&LANG_RUST);
+    let confidence = if rust_only { "never wrong" } else { "syntax-based, verify overloads and shadowing" };
     let mut precise_sum = 0usize;
     for &d in &defs {
         println!("{}", fmt_sym(&sym_t, &paths, d));
@@ -1055,7 +1171,7 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
         precise_sum += calls.len();
         let mut rows: Vec<(String, u32, String)> = calls.iter().map(|&c| caller_label(c)).collect();
         rows.sort();
-        println!("  ← {} confirmed callers (never wrong):", rows.len());
+        println!("  ← {} confirmed callers ({confidence}):", rows.len());
         for (p, ln, cq) in rows.iter().take(limit) {
             println!("{}", append_src(format!("    {p}:{ln}\tin {cq}"), src.line(p, *ln)));
         }
@@ -1071,7 +1187,11 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
     // 落とした分は件数で言う (「全 call site はどれかの欄にある」を崩さない)。
     let unreachable = |c: EntityId| is_method_syntax(&call_t, c) && defs.iter().all(|&d| takes_no_self(&sym_t, d));
     let unresolved_calls: Vec<EntityId> =
-        name_matches.iter().copied().filter(|&c| !matches!(call_t.entity(c).get("callee_sym"), Some(Value::Ref(_)))).collect();
+        name_matches.iter().copied().filter(|&c| {
+            let ce = call_t.entity(c);
+            !matches!(ce.get("callee_sym"), Some(Value::Ref(_)))
+                && !matches!(ce.get("value_sym"), Some(Value::Ref(t)) if !defs.contains(&t))
+        }).collect();
     let no_self_skipped = unresolved_calls.iter().filter(|&&c| unreachable(c)).count();
     let mut cand: Vec<(String, u32, String, u32)> = unresolved_calls
         .iter()
@@ -1086,7 +1206,7 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
     let other = name_total.saturating_sub(precise_sum).saturating_sub(cand.len()).saturating_sub(no_self_skipped);
     if !cand.is_empty() {
         println!(
-            "  ⚠ {} unresolved candidates (name matches but unconfirmed — check these; anything missing from confirmed is here):",
+            "  ⚠ {} unresolved candidates (name matches but unconfirmed — check these; value-ref means a possible callback):",
             cand.len()
         );
         for (p, ln, cq, res) in cand.iter().take(limit) {
@@ -1105,7 +1225,8 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
     if other > 0 {
         let mut to: HashMap<EntityId, usize> = HashMap::new();
         for &c in &name_matches {
-            if let Some(Value::Ref(e)) = call_t.entity(c).get("callee_sym")
+            let ce = call_t.entity(c);
+            if let Some(Value::Ref(e)) = ce.get("callee_sym").or_else(|| ce.get("value_sym"))
                 && !defs.contains(&e)
             {
                 *to.entry(e).or_default() += 1;
@@ -1122,6 +1243,11 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
         if to.len() > limit {
             println!("    … (+{} definitions omitted)", to.len() - limit);
         }
+    }
+    if !rust_only {
+        println!("# {name_total} indexed calls/refs named `{bare}`: {precise_sum} confirmed, {} candidates, {other} resolved elsewhere", cand.len());
+        audit_text();
+        return;
     }
     let (skipped, buckets) = if no_self_skipped > 0 { (format!(" + {no_self_skipped} method-syntax (can't reach it)"), 4) } else { (String::new(), 3) };
     println!(
@@ -1148,6 +1274,7 @@ pub(crate) fn run_callers(db_path: &str, name: &str, narrow: &Narrow, limit: usi
             break;
         }
     }
+    audit_text();
 }
 
 /// `def` が属する impl block の trait 名 (同 file・同 型 の impl edge から引く)。
@@ -1245,16 +1372,7 @@ pub(crate) fn run_callees(db_path: &str, name: &str, narrow: &Narrow, limit: usi
     }
     for &d in &defs {
         println!("{}", fmt_sym(&sym_t, &paths, d));
-        let calls = call_t.where_eq("caller", Value::Ref(d)).find().unwrap();
-        // callee_sym が set = workspace 定義に確定、未 set = 外部/std/型推論待ち。
-        let mut resolved: HashMap<EntityId, usize> = HashMap::new();
-        let mut external: HashMap<String, usize> = HashMap::new();
-        for &c in &calls {
-            match call_t.entity(c).get("callee_sym") {
-                Some(Value::Ref(t)) => *resolved.entry(t).or_default() += 1,
-                _ => *external.entry(txt(call_t.entity(c).get("callee"))).or_default() += 1,
-            }
-        }
+        let CalleeCounts { resolved, external, values } = callee_counts(&call_t, &sym_t, d);
         let mut rows: Vec<(String, u32, EntityId, usize)> = resolved
             .iter()
             .map(|(&t, &n)| {
@@ -1270,15 +1388,54 @@ pub(crate) fn run_callees(db_path: &str, name: &str, narrow: &Narrow, limit: usi
         if rows.len() > limit {
             println!("    {}", omitted(rows.len(), limit));
         }
-        if !external.is_empty() {
-            let mut ext: Vec<(&String, &usize)> = external.iter().collect();
-            ext.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0))); // 呼び回数 降順
-            let shown: Vec<String> = ext.iter().take(12).map(|(n, c)| format!("{n}(×{c})")).collect();
-            println!(
-                "  → {} external/unresolved (std/deps/type inference pending): {}{}",
-                external.len(), shown.join(", "), if external.len() > 12 { " …" } else { "" }
-            );
+        print_values(&values, limit);
+        print_external(&external, 12);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CalleeCounts {
+    pub(crate) resolved: HashMap<EntityId, usize>,
+    pub(crate) external: HashMap<String, usize>,
+    pub(crate) values: HashMap<String, usize>,
+}
+
+pub(crate) fn callee_counts(call_t: &Table, sym_t: &Table, d: EntityId) -> CalleeCounts {
+    let mut out = CalleeCounts::default();
+    for c in call_t.where_eq("caller", Value::Ref(d)).find().unwrap() {
+        let ce = call_t.entity(c);
+        if let Some(Value::Ref(t)) = ce.get("callee_sym") {
+            *out.resolved.entry(t).or_default() += 1;
+        } else if num(ce.get("res")) == R_VALUE && num(ce.get("lang")) != LANG_RUST {
+            let name = match ce.get("value_sym") {
+                Some(Value::Ref(t)) => sym_qual(sym_t, t),
+                _ => txt(ce.get("callee")),
+            };
+            *out.values.entry(name).or_default() += 1;
+        } else if active_call(call_t, c) {
+            *out.external.entry(txt(ce.get("callee"))).or_default() += 1;
         }
+    }
+    out
+}
+
+pub(crate) fn print_values(values: &HashMap<String, usize>, limit: usize) {
+    print_named_counts(values, limit, "value refs (possible callbacks)");
+}
+
+pub(crate) fn print_external(external: &HashMap<String, usize>, limit: usize) {
+    print_named_counts(external, limit, "external/unresolved (std/deps/type inference pending)");
+}
+
+fn print_named_counts(external: &HashMap<String, usize>, limit: usize, label: &str) {
+    if !external.is_empty() {
+        let mut ext: Vec<(&String, &usize)> = external.iter().collect();
+        ext.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0))); // 呼び回数 降順
+        let shown: Vec<String> = ext.iter().take(limit).map(|(n, c)| format!("{n}(×{c})")).collect();
+        println!(
+            "  → {} {label}: {}{}",
+            external.len(), shown.join(", "), if external.len() > limit { " …" } else { "" }
+        );
     }
 }
 
@@ -1357,7 +1514,8 @@ pub fn cmd_text(args: &[String]) {
     let flags = ["-e", "--regex", "--and", "--files"];
     let rest: Vec<String> = args.iter().filter(|a| !flags.contains(&a.as_str())).cloned().collect();
     let o = parse_opts(&rest);
-    let (path_fs, terms): (Vec<&String>, Vec<&String>) = o.pos.iter().partition(|a| a.starts_with("path:"));
+    let lang_filter = o.pos.iter().find_map(|a| a.strip_prefix("lang:")).map(code_lang);
+    let (path_fs, terms): (Vec<&String>, Vec<&String>) = o.pos.iter().filter(|a| !a.starts_with("lang:")).partition(|a| a.starts_with("path:"));
     let path_fs: Vec<&str> = path_fs.iter().map(|a| &a["path:".len()..]).filter(|f| !f.is_empty()).collect();
     let terms: Vec<String> = terms.into_iter().cloned().collect();
     if terms.is_empty() {
@@ -1394,6 +1552,7 @@ pub fn cmd_text(args: &[String]) {
             let er = file_t.entity(e);
             (txt(er.get("path")), e, num(er.get("lang")))
         })
+        .filter(|(_, _, l)| lang_filter.is_none_or(|wanted| wanted == *l))
         .filter(|(p, _, _)| path_fs.is_empty() || path_fs.iter().any(|f| p.contains(f)))
         .collect();
     files.sort();
@@ -1420,8 +1579,8 @@ pub fn cmd_text(args: &[String]) {
         // 実際に行が当たった file だけ数える (足切り通過数を files に出すと嘘になる)。
         let mut file_hits = 0usize;
         let syms = syms_by_file.get(fe);
-        // 非 Rust は sym を持たないので、本文から container を作る (見出し階層 / [table] / キーパス)。
-        let containers = if *lang == LANG_RUST { Vec::new() } else { text_containers(*lang, &src) };
+        // 定義を持たない形式は本文から container を作る (見出し階層 / [table] / キーパス)。
+        let containers = if has_symbols(*lang) { Vec::new() } else { text_containers(*lang, &src) };
         for (i, line) in src.lines().enumerate() {
             if !m.hit(line) {
                 continue;
@@ -1438,7 +1597,7 @@ pub fn cmd_text(args: &[String]) {
             // `//!` はモジュール doc (どの item のものでもない)。
             let is_mod_doc = *lang == LANG_RUST && text.starts_with("//!");
             let is_doc = text.starts_with("///");
-            let encl = if *lang != LANG_RUST {
+            let encl = if !has_symbols(*lang) {
                 let idx = containers.partition_point(|(l, _)| *l <= ln);
                 (idx > 0).then(|| (containers[idx - 1].1.clone(), "in"))
             } else if is_mod_doc {
@@ -1653,8 +1812,8 @@ pub(crate) fn run_outline(db_path: &str, path_arg: &str, limit: usize) {
         return;
     };
     let path = paths.get(&fe).map(String::as_str).unwrap_or("?");
-    // 非 Rust は見出し構造 (md の # 階層 / toml の [table] / yaml のキーパス) を出す。`read <file>#<見出し>` の目次。
-    if num(file_t.entity(fe).get("lang")) != LANG_RUST {
+    // ドキュメントは見出し構造 (md の # 階層 / toml の [table] / yaml のキーパス) を出す。`read <file>#<見出し>` の目次。
+    if !has_symbols(num(file_t.entity(fe).get("lang"))) {
         let Ok(src) = std::fs::read_to_string(path) else {
             eprintln!("# cannot read source: {path}");
             return;
@@ -1712,7 +1871,7 @@ pub(crate) fn outline_dir(file_t: &Table, sym_t: &Table, paths: &HashMap<EntityI
         let er = file_t.entity(*e);
         let loc = num(er.get("loc"));
         match n_syms.get(e) {
-            Some(n) if num(er.get("lang")) == LANG_RUST => println!("{p}\t{n} symbols / {loc} loc"),
+            Some(n) if has_symbols(num(er.get("lang"))) => println!("{p}\t{n} symbols / {loc} loc"),
             _ => println!("{p}\t{loc} loc"),
         }
     }
@@ -1728,13 +1887,17 @@ pub fn cmd_stats(args: &[String]) {
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
     let call_t = db.get_table("call").unwrap();
-    let n_call = call_t.all().count().unwrap();
+    let n_call = call_t.all().count().unwrap() - call_t.where_eq("res", R_PENDING_VALUE).count().unwrap();
     // file 表には非 Rust テキストも載る。合算だけ出すと「Rust の規模」に見えてしまうので分けて出す。
     let n_rust = file_t.where_eq("lang", LANG_RUST).count().unwrap();
-    let n_text = file_t.all().count().unwrap() - n_rust;
+    let n_ts = file_t.where_eq("lang", LANG_TS).count().unwrap();
+    let n_swift = file_t.where_eq("lang", LANG_SWIFT).count().unwrap();
+    let total_files = file_t.all().count().unwrap();
+    let n_text = total_files - n_rust - n_ts - n_swift;
+    let extra = if n_ts + n_swift > 0 { format!(" + {n_ts} typescript + {n_swift} swift") } else { String::new() };
     println!(
-        "index: {} files ({} rust + {} text) / {} symbols / {} call-sites",
-        n_rust + n_text,
+        "index: {} files ({} rust{extra} + {} text) / {} symbols / {} call-sites",
+        total_files,
         n_rust,
         n_text,
         sym_t.all().count().unwrap(),
@@ -1759,10 +1922,14 @@ pub fn cmd_stats(args: &[String]) {
     // bake の有無は **精度そのもの**なのに、今までは capacity 行の `ref x%` から読むしかなかった。
     // (再 index で SCIP が落ちても気付けず、impact が静かに縮む事故が起きる)
     let n_ref = db.get_table("ref").map(|t| t.all().count().unwrap_or(0)).unwrap_or(0);
+    if n_ts + n_swift > 0 {
+        println!("TypeScript / Swift: tree-sitter syntax only, no compiler type information");
+    }
     match (scip_stale_files(&db), n_ref) {
+        _ if n_rust == 0 => println!("bake: not applicable (Rust only)"),
         (Some(u), n) if u >= SCIP_STALE_FILES => println!("bake: done ({n} refs) but {u} files changed since → re-run `kenning bake`"),
-        (Some(_), n) => println!("bake: done ({n} refs) = refs / callers at rust-analyzer precision"),
-        (None, _) => println!("bake: none = syn layer only (fewer confirmed edges). `kenning bake` for precision"),
+        (Some(_), n) => println!("bake: done ({n} refs) = Rust refs / callers at rust-analyzer precision"),
+        (None, _) => println!("bake: none = Rust syn layer only (fewer confirmed edges). `kenning bake` for precision"),
     }
     // 解決率は **外部呼び出しを分母から外して**出す。std / 依存 crate への呼び出しは index に
     // 定義が無く構造的に解決不能で、混ぜると「率が低い = 精度が低い」に読めてしまうため
@@ -1804,7 +1971,8 @@ pub fn cmd_stats(args: &[String]) {
         .map(|c| (sym_t.where_eq("crate_", c.as_str()).count().unwrap(), c))
         .collect();
     rows.sort_by_key(|a| std::cmp::Reverse(a.0));
-    println!("crates ({}):", rows.len());
+    let groups = if n_ts + n_swift == 0 { "crates" } else { "Rust crates / other languages" };
+    println!("{groups} ({}):", rows.len());
     for (n, c) in rows.iter().take(20) {
         println!("  {n:>5}  {c}");
     }

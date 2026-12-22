@@ -3,18 +3,59 @@
 The short version is `CLAUDE.md` at the repo root (read every turn). This is the detailed version: read only the
 section you need with `kenning read docs/GUIDE.md#<heading>`.
 
-kenning is a **semantic navigation CLI** for Rust code. Its customer is Claude itself, exploring code.
+kenning is a **semantic navigation CLI** for Rust, TypeScript / TSX and Swift.
 Instead of grep + Read, it returns a few precise rows (`path:line<TAB>detail`, which can go straight to Read).
 
 ## The rule (one line)
 
-**Search inside a Rust repo with kenning.** Symbol questions (definition / callers / callees / implementations /
-impact / faceted) go to `kenning <cmd>`; full-text search goes to `kenning text` — **`.rs`, `.md`, `.toml` and `.yml`
+**Search inside a repo with kenning.** Symbol questions (definition / callers / callees / implementations /
+impact / faceted) go to `kenning <cmd>`; full-text search goes to `kenning text` — **`.rs`, `.ts`, `.tsx`, `.swift`, `.md`, `.toml` and `.yml`
 all through the same tool**, with context annotations, so it is a superset of grep. No db management (it is automatic).
 Fall back to grep only for files kenning skips: binary / over 1 MiB / gitignored / generated lock files. Regex is
 `text -e`, a dir filter is `text … path:<dir>`, same-named symbols are narrowed with `read`'s `crate:` / `path:` /
 `--all`, the code around a line is `read <path>:<line>` (a range is `read <path>:<from>-<to>`), a md section is
 `read <file>#<heading>`, a crate map is `outline <dir>`. stderr is a single summary line, so `2>/dev/null` is unnecessary.
+
+## Language support
+
+Use `def`, `find`, `read`, `outline`, `text`, `search`, `context`, `callers`, `callees`, `impact` and `path`
+for Rust, TypeScript and Swift. Use `Type::method` in all three languages. For symbol lookups, `find`,
+`search` and `text`, narrow by `lang:ts` (includes TSX), `lang:swift` or `lang:rust`.
+Outside a Git or sinfo repo, a Cargo.toml, package.json, tsconfig.json or Package.swift can identify the root.
+The first query with this version rebuilds older automatic indexes.
+
+- TypeScript includes .ts, .tsx, .mts and .cts files. Try `kenning context Home lang:ts` for JSX components,
+  `kenning search kind:interface` for interfaces and `kenning read Store::load` for methods.
+  Relative imports, default and named import aliases, re-exports (`export { a as b } from`, `export *`) and
+  single-target `compilerOptions.paths` mappings resolve across files. The nearest tsconfig.json is read with
+  comments and trailing commas, relative `extends`, and `references` to other tsconfig*.json files.
+  Configs extended from npm packages, namespace imports (`ns.save()`) and dynamic imports need manual inspection.
+- Swift includes classes, structs, protocols, enums, actors, extensions, functions and properties.
+  Use `kenning read ContentView::body lang:swift` for SwiftUI. Cross-file calls remain candidates.
+- TS and Swift use Tree-sitter on UTF-8 files up to 1 MiB. Confirmed edges are syntax matches.
+  There is no compiler type checking or cross-language binding resolution. Check overloaded names,
+  dynamic dispatch and shadowed names. Test discovery recognizes `test` / `it` callbacks, including `.only`,
+  `.skip` and `.each`, and Swift `@Test` or `test…` methods in `…Tests` or `XCTestCase` classes. Calls in
+  `beforeEach` or a `describe` body belong to no single test. `tests` reports their count.
+- Rust retains syn and optional rust-analyzer. `bake`, SCIP references, `impls`, `changes`,
+  `tests --since`, Cargo run hints and dead-code analysis are Rust-specific.
+
+### Checking callbacks and remaining mentions
+
+Run `kenning callers ContentView::refresh lang:swift --audit` to review a change in one pass.
+
+- A call such as `refresh()` appears under confirmed callers when the syntax identifies one matching target.
+- TS and Swift show possible callbacks as `[value-ref]`. Examples include `items.map(refresh)`,
+  `onClick={refresh}`, `Button(action: refresh)` and `onChanged: self.refresh`. A function may be passed
+  without ever being called. `context` and `callees` separate outgoing values from direct calls.
+  `impact` and `tests` follow these candidates unless you use `--confirmed-only`.
+  Dynamic keys, complex bindings and callbacks forwarded through variables may need manual review.
+- For all three languages, `--audit` scans indexed source files for the exact, case-sensitive bare name.
+  It displays `[text]` for matching lines without an indexed call or reference of that name and for lines with
+  multiple occurrences. These can include declarations, imports, comments and strings. They never create graph
+  edges. The scan covers the selected definitions' languages, including calls outside a definition's `path:`.
+  A different spelling such as an import alias may appear in the graph only. The counts measure lines and
+  cannot establish recall. Use `--limit 0` to see every row. Standard queries skip this scan.
 
 ## Usage (zero ceremony: cd and ask)
 
@@ -25,16 +66,19 @@ kenning callers <name>          # and incrementally updated on changes (progress
 
 ```bash
 kenning def     <name> [path:S]     # location + signature + first doc line (like hover)
+kenning context <name> [container] [crate:X] [path:S]
+                                    # signature + direct callers/callees + related tests (5 per group, --limit 0 for all)
 kenning read    <name> [container] [crate:X] [path:S] [--all]  # body of the definition (def + Read in one step; start here). Narrow same-named ones or --all
 kenning read    <path>:<line>       # body of the item enclosing that line (instead of grep -n → sed). Non-Rust: the section under the heading
 kenning read    <path>:<from>-<to>  # a line range (instead of sed -n 'A,Bp'). Lists the definitions / headings it spans first
 kenning read    <file>#<heading>    # under a md heading / toml [table] / yaml key (instead of cutting CHANGELOG with awk)
+                                    # Add --max-lines N to any read form (400 per body by default, 0 for unlimited).
 kenning find    <substr>            # substring match on symbol names + file basenames (discovery; doubles as `find -name`)
 kenning text    <term>... [-e] [--and] [--files] [path:S]  # full-text search + context (.rs = function / .md = heading path /
                                     #   .toml = [table]). Several terms = OR by default / `--and` = every term (`grep X | grep Y`),
                                     #   -e = regex ((?-i) for case-sensitive), `--files` = per-file counts only (`rg -c`, to
                                     #   triage a wide term), path: = dir filter. Ends with `# N hits / M files`
-kenning callers <name> [container] [crate:X] [path:S]  # who-calls: confirmed ∪ unresolved candidates, with positions (container `-` selects the free fn; crate: / path: also narrow)
+kenning callers <name> [container] [crate:X] [path:S] [--audit]  # who-calls: confirmed ∪ unresolved candidates, with positions (container `-` selects the free fn; crate: / path: also narrow)
 kenning callees <name> [container] [path:S]  # what X calls (outgoing)
 kenning edges                       # TSV of all cross-file call edges (from TAB to TAB count). Raw material for a dependency graph
 kenning refs    <name> [container]  # find-all-refs (needs a --scip index; includes type refs and reads/writes)
@@ -44,6 +88,7 @@ kenning impact  <name> [container] [path:S] [--confirmed-only]  # transitive cal
                                     #   follows pass-by-value refs (map(f), when the name is unique) and via candidates
                                     #   (one name-match-only edge). Confirmed edges only: --confirmed-only
 kenning tests   <name> [container] [path:S]  # tests that reach it = impact ∩ is_test (what to run after a change. [d] = confirmed / [c1] = via candidates)
+kenning tests   --since HEAD        # tests for changed functions and methods, including body-only edits
 kenning path    <from> <to>         # call chain from → to (shortest). If `to` has several same-named definitions (`park`),
                                     #   continues from the end as a tree of delegations to them (including enum dispatch targets)
 kenning search  kind:method vis:pub container:Engine calls:unwrap path:engine.rs  # faceted AND
@@ -84,14 +129,24 @@ kenning cache [ls|prune] [--older-than D] [--dry-run]  # inventory / cleanup of 
 ```
 
 What gets indexed follows **the same rules as rg** (respects .gitignore / .ignore / hidden dirs; `target/` and
-`node_modules/` are always excluded). Only repos with gitignored generated `.rs` that is actually compiled need
-`KENNING_NO_IGNORE=1`.
+`node_modules/` are always excluded). To include generated code such as ignored Swift bindings, set
+`KENNING_NO_IGNORE=1` when building a fresh index. Keep the same setting for updates. The flag disables
+ignore rules for the whole repository. Hidden directories, `target/` and `node_modules/` stay excluded.
 
 Manual control, only when needed: `--db <path>` / env `KENNING_DB` (an explicit db is not auto-indexed),
 `KENNING_NO_AUTO=1` (turns off all the magic), `KENNING_NO_STALE=1` (turns off only the freshness check).
 The binary is `~/.cargo/bin/kenning` (installed with cargo install --path .).
 
 ## Checking mid-refactor (don't run cargo check every time)
+
+Use `kenning tests --since HEAD` to choose tests after editing. It compares the indexed working tree
+with a Git commit (also accepts e.g. `main` or `HEAD~3`), including staged, unstaged and untracked Rust files.
+It follows callers from all touched functions and methods together. Edited tests appear once at `[d0]`.
+The run hint includes tests hidden by `--limit`. Above eight distinct names it suggests the full suite.
+Use `--confirmed-only` to exclude candidate and pass-by-value edges.
+
+This is a static selection. Removed definitions, changes outside functions and tests that launch a binary
+can escape the call graph. Run the full suite when those matter. Use `changes --since HEAD` to check for broken calls.
 
 **During** a change that spans many files, check with `kenning changes --since HEAD`, and for anything whose signature
 changed, list the places to fix with `kenning callers <name>`. **Run `cargo check` once at the end of the turn** (the
@@ -175,12 +230,11 @@ keeping one includer, moving the helpers into a crate, or `rustup update` (1.94.
   `search callers:0 namecalls:0`).
 - 0 `callers` for a trait-impl method means it is **called through the trait** (not unused). A `#` line says so and
   points to `impls <Trait>`. Exclude them from unused checks with `search … traitimpl:0`.
-- `callers` is split three ways: **confirmed (never wrong) + unresolved candidates (check them with Read) + resolved to
-  another same-named symbol**. Whether you have every caller is decided by the sum of the three; no need to go back to grep.
-- `tests` / `impact` have two layers: **confirmed `[dN]` (N = call depth) + via candidates `[c1]`**. `[c1]` = not reached
-  by confirmed edges, but reached by crossing one name-match-only edge (a method call with an unknown receiver type /
-  a call through a trait = a generic wrapper calling `poll_next` of `impl Stream for X`). Together they are everything
-  statically reachable, so don't add grep results. Running both sets of tests is the safe side; to narrow, read `[c1]`
+- `callers` groups indexed sites by confirmed calls, unresolved candidates and other same-named targets.
+  Use `--audit` for the remaining source lines.
+- `tests` / `impact` have two layers. `[dN]` records depth and `[cN]` counts candidate edges along a path.
+  Candidates include callbacks, methods with an unknown receiver type and calls through traits.
+  For regression checks, consider both sets of tests. To narrow the list, inspect the candidate rows
   and decide. Names with too many same-named definitions to follow candidates appear on a `#` line (check with the ⚠ of
   `callers <that qualified name>`). `Drop::drop` can't be called by name, so it is never a candidate.
 - `g()` from `use a::f as g` counts as a call to `f` (it shows up in `callers f`). Same for `use a::{self as aa}` /

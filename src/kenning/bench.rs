@@ -104,6 +104,7 @@ pub(crate) fn classify_calls(sym_t: &Table, call_t: &Table, name: &str) -> (usiz
     let defs: HashSet<EntityId> = sym_t.where_eq("name", name).find().unwrap().into_iter().collect();
     let (mut sure, mut other, mut cand) = (0, 0, 0);
     for c in call_t.where_eq("callee", name).find().unwrap() {
+        if !active_call(call_t, c) { continue; }
         match call_t.entity(c).get("callee_sym") {
             Some(Value::Ref(d)) => {
                 if defs.contains(&d) {
@@ -602,7 +603,7 @@ pub(crate) fn bench_micro(db_path: &str, sym_t: &Table, call_t: &Table, files: &
     drop(db2);
 
     let n_sym = sym_t.all().count().unwrap();
-    let n_call = call_t.all().count().unwrap();
+    let n_call = ResolveStats::of(call_t).total;
     println!("index: {} files / {} symbols / {} call-sites", files.len(), n_sym, n_call);
 
     timed("kind=fn", || sym_t.where_eq("kind", K_FN).count().unwrap());
@@ -712,6 +713,7 @@ fn call_rows(db: &Database) -> CallRows {
     let mut m = CallRows::new();
     for c in call_t.all().find().unwrap_or_default() {
         let er = call_t.entity(c);
+        if num(er.get("lang")) != LANG_RUST { continue; }
         let key = (paths.get(&ref_of(er.get("file"))).cloned().unwrap_or_default(), num(er.get("line")), txt(er.get("callee")));
         let target = match er.get("callee_sym") {
             Some(Value::Ref(t)) => {
