@@ -38,6 +38,8 @@ jobs:
       - run: npm install -g @ast-grep/cli
       - run: ./bench/corpus.sh
       - name: bake
+        env:
+          KENNING_BAKE_FORCE: "1" # runner の空きは初回の目安 6GB に少し足りない (実際の peak は 2〜3GB)
         run: |
           set -e
           D=~/.cache/kenning-bench
