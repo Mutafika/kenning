@@ -450,6 +450,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         for (p, facts) in batch.iter().zip(extract_parallel(batch)) {
             match facts {
                 Some(facts) => {
+                    n_skip += facts.unparsed as u64;
                     insert_file_facts(&file_t, &sym_t, &mut acc, dir, &p.to_string_lossy(), facts);
                     n_files += 1;
                 }

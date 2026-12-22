@@ -55,16 +55,37 @@ pub(crate) fn open_ro(db_path: &str) -> Option<RoDb> {
 }
 
 /// ファイル eid → path のキャッシュ (sym の所在解決に使う)。
-pub(crate) fn file_paths(file_t: &Table) -> HashMap<EntityId, String> {
-    let mut m = HashMap::new();
-    for e in file_t.all().find().unwrap() {
-        m.insert(e, txt(file_t.entity(e).get("path")));
+pub(crate) fn file_paths<'a>(file_t: &'a Table<'a>) -> Paths<'a> {
+    Paths { file_t, seen: Default::default(), all: Default::default() }
+}
+
+/// file の eid → path。1 問が触る file は普通数件なので、引かれた分だけ読む (全 file を先に読むと、
+/// 答えが 1 行でも repo の大きさに比例して遅くなる)。全件が要る所だけ `all()`。
+pub(crate) struct Paths<'a> {
+    file_t: &'a Table<'a>,
+    /// 読んだ path は process が終わるまで持つ (1 問 1 process なので解放しない)。
+    seen: std::cell::RefCell<HashMap<EntityId, Option<&'static String>>>,
+    all: std::cell::OnceCell<HashMap<EntityId, String>>,
+}
+
+impl Paths<'_> {
+    pub(crate) fn get(&self, e: &EntityId) -> Option<&String> {
+        if let Some(all) = self.all.get() {
+            return all.get(e);
+        }
+        *self.seen.borrow_mut().entry(*e).or_insert_with(|| {
+            let path = if *e == 0 { String::new() } else { txt(self.file_t.entity(*e).get("path")) };
+            (!path.is_empty()).then(|| &*Box::leak(Box::new(path)))
+        })
     }
-    m
+
+    pub(crate) fn all(&self) -> &HashMap<EntityId, String> {
+        self.all.get_or_init(|| self.file_t.all().find().unwrap().into_iter().map(|e| (e, txt(self.file_t.entity(e).get("path")))).collect())
+    }
 }
 
 /// sym 1 行を `path:line<TAB>vis [async] kind Qual::name  (crate) [#test]` に整形。
-pub(crate) fn fmt_sym(sym_t: &Table, paths: &HashMap<EntityId, String>, eid: EntityId) -> String {
+pub(crate) fn fmt_sym(sym_t: &Table, paths: &Paths, eid: EntityId) -> String {
     let er = sym_t.entity(eid);
     let name = txt(er.get("name"));
     let container = txt(er.get("container"));
@@ -136,7 +157,7 @@ pub(crate) fn extend_up(lines: &[&str], start: usize) -> usize {
     s
 }
 
-pub(crate) fn print_syms(sym_t: &Table, paths: &HashMap<EntityId, String>, eids: &[EntityId], limit: usize, with_sig: bool) {
+pub(crate) fn print_syms(sym_t: &Table, paths: &Paths, eids: &[EntityId], limit: usize, with_sig: bool) {
     let mut rows: Vec<(String, u32, EntityId)> = eids
         .iter()
         .map(|&e| {
@@ -450,7 +471,7 @@ impl<'a> Narrow<'a> {
     }
 
     /// 名前 (修飾名も可) に一致し、絞り込みを満たす定義。
-    pub(crate) fn defs(&self, sym_t: &Table, paths: &HashMap<EntityId, String>, name: &str) -> Vec<EntityId> {
+    pub(crate) fn defs(&self, sym_t: &Table, paths: &Paths, name: &str) -> Vec<EntityId> {
         let mut defs = defs_of(sym_t, name, self.container);
         if let Some(lang) = self.lang.map(code_lang) {
             defs.retain(|&e| num(sym_t.entity(e).get("lang")) == lang);
@@ -501,11 +522,11 @@ pub(crate) fn looks_like_path(s: &str) -> bool {
 }
 
 /// file の解決 (outline / read 共通): 完全一致 → 末尾一致 (`src/lib.rs` で index の絶対 path に当たる)。
-pub(crate) fn find_file(file_t: &Table, paths: &HashMap<EntityId, String>, arg: &str) -> Option<EntityId> {
+pub(crate) fn find_file(file_t: &Table, paths: &Paths, arg: &str) -> Option<EntityId> {
     match file_t.where_eq("path", arg).find_one().unwrap() {
         Some(e) => Some(e),
         None => {
-            let mut hits: Vec<(&String, EntityId)> = paths.iter().filter(|(_, p)| p.ends_with(arg)).map(|(e, p)| (p, *e)).collect();
+            let mut hits: Vec<(&String, EntityId)> = paths.all().iter().filter(|(_, p)| p.ends_with(arg)).map(|(e, p)| (p, *e)).collect();
             hits.sort();
             hits.first().map(|(_, e)| *e)
         }
@@ -513,7 +534,7 @@ pub(crate) fn find_file(file_t: &Table, paths: &HashMap<EntityId, String>, arg: 
 }
 
 /// sym の本体を `path:line<TAB>詳細` の見出し + 行番号付きで出す (read の中核)。
-pub(crate) fn print_sym_body(sym_t: &Table, paths: &HashMap<EntityId, String>, eid: EntityId, max_lines: usize) {
+pub(crate) fn print_sym_body(sym_t: &Table, paths: &Paths, eid: EntityId, max_lines: usize) {
     let er = sym_t.entity(eid);
     let path = paths.get(&ref_of(er.get("file"))).cloned().unwrap_or_default();
     let start = num(er.get("line")) as usize;
@@ -554,7 +575,7 @@ pub(crate) fn run_read_range(db_path: &str, path_arg: &str, from: usize, to: usi
         println!("# file not found: {path_arg}");
         return;
     };
-    let path = paths[&fe].clone();
+    let path = paths.get(&fe).cloned().unwrap_or_default();
     let lang = num(file_t.entity(fe).get("lang"));
     let Ok(src) = std::fs::read_to_string(&path) else {
         println!("# cannot read source: {path}");
@@ -612,7 +633,7 @@ pub(crate) fn run_read_at(db_path: &str, path_arg: &str, line: usize, max_lines:
         println!("# file not found: {path_arg}");
         return;
     };
-    let path = paths[&fe].clone();
+    let path = paths.get(&fe).cloned().unwrap_or_default();
     let lang = num(file_t.entity(fe).get("lang"));
     if has_symbols(lang) {
         // 囲む item = line <= L <= end_line を満たす中で開始行が最大のもの (impl 内 method なら method)
@@ -661,7 +682,7 @@ pub(crate) fn run_read_section(db_path: &str, path_arg: &str, heading: &str, max
         println!("# file not found: {path_arg}");
         return;
     };
-    let path = paths[&fe].clone();
+    let path = paths.get(&fe).cloned().unwrap_or_default();
     let lang = num(file_t.entity(fe).get("lang"));
     let Ok(src) = std::fs::read_to_string(&path) else {
         println!("# cannot read source: {path}");
@@ -763,10 +784,11 @@ pub fn cmd_find(args: &[String]) {
     let Some(db) = open_ro(&o.db) else { return };
     let file_t = db.get_table("file").unwrap();
     let sym_t = db.get_table("sym").unwrap();
-    let mut paths = file_paths(&file_t);
+    let paths = file_paths(&file_t);
+    let mut files = paths.all().clone();
     let lang = o.pos[1..].iter().find_map(|a| a.strip_prefix("lang:")).map(code_lang);
     if let Some(l) = lang {
-        paths.retain(|&e, _| num(file_t.entity(e).get("lang")) == l);
+        files.retain(|&e, _| num(file_t.entity(e).get("lang")) == l);
     }
     let hits: Vec<EntityId> = sym_t
         .all()
@@ -778,7 +800,7 @@ pub fn cmd_find(args: &[String]) {
         .collect();
     println!("# {} symbols  [name ~ \"{needle}\"]", hits.len());
     print_syms(&sym_t, &paths, &hits, o.limit, false);
-    print_file_hits(&file_t, &paths, &needle, o.limit);
+    print_file_hits(&file_t, &files, &needle, o.limit);
 }
 
 /// `find` のファイル名一致部分 — basename 一致を `path<TAB>L loc` で (outline <dir> と同じ形)。
@@ -834,7 +856,7 @@ pub(crate) struct SearchHits {
     pub(crate) zero_query: bool,
 }
 
-pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &HashMap<EntityId, String>, facets: &[String], lexical: bool) -> SearchHits {
+pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &Paths, facets: &[String], lexical: bool) -> SearchHits {
     let mut q = sym_t.all();
     let mut applied: Vec<String> = Vec::new();
     let mut calls_filters: Vec<String> = Vec::new(); // calls:X = 本体で X を呼ぶ sym に絞る (edge facet)
@@ -1042,7 +1064,7 @@ pub fn cmd_callers(args: &[String]) {
 
 /// 索引が説明できない単語一致を別枠に残す。行単位なので同じ名前が 1 行に
 /// 複数あれば、片方が call でも省かない。文字列・コメントはグラフに流さない。
-fn audit_callers(bare: &str, langs: &HashSet<u32>, paths: &HashMap<EntityId, String>, covered: &HashSet<(EntityId, u32)>, limit: usize) {
+fn audit_callers(bare: &str, langs: &HashSet<u32>, paths: &Paths, covered: &HashSet<(EntityId, u32)>, limit: usize) {
     if bare.is_empty() { return; }
     let word = |c: char| c == '_' || c.is_alphanumeric();
     let left = if bare.starts_with(word) { r"\b" } else { "" };
@@ -1051,7 +1073,7 @@ fn audit_callers(bare: &str, langs: &HashSet<u32>, paths: &HashMap<EntityId, Str
         eprintln!("# audit skipped: search term too long");
         return;
     };
-    let mut files: Vec<_> = paths.iter().filter(|(_, p)| {
+    let mut files: Vec<_> = paths.all().iter().filter(|(_, p)| {
         let lang = lang_of(Path::new(p));
         has_symbols(lang) && (langs.is_empty() || langs.contains(&lang))
     }).collect();
@@ -1717,7 +1739,7 @@ pub(crate) fn strip_comment_and_strings(line: &str) -> String {
 /// 返り値 = 「現れた = まだ使われている可能性がある」名前の集合。
 /// 定義そのものの行は数えない (定義数だけ差し引く。同じ行に 2 度出る形は「使用あり」に倒す = 安全側)。
 pub(crate) fn names_used_lexically(
-    paths: &HashMap<EntityId, String>,
+    paths: &Paths,
     sym_t: &Table,
     hits: &[EntityId],
     dead: &HashSet<EntityId>, // 既に dead と判定済みの定義。その本体の中の出現は「使用」に数えない
@@ -1744,7 +1766,7 @@ pub(crate) fn names_used_lexically(
         let (s0, e0) = (num(er.get("line")), num(er.get("end_line")));
         dead_ranges.entry(p.clone()).or_default().push((s0, e0.max(s0)));
     }
-    let files: Vec<String> = paths.values().cloned().collect();
+    let files: Vec<String> = paths.all().values().cloned().collect();
     let counted = par_map(&files, |p| {
         let Ok(src) = std::fs::read_to_string(p) else { return HashMap::new() };
         let ranges = dead_ranges.get(p);
@@ -1836,7 +1858,7 @@ pub(crate) fn run_outline(db_path: &str, path_arg: &str, limit: usize) {
 /// `outline <dir>` — 配下の index 済み file を `path<TAB>N symbols / L loc` で列挙。相対 (`src`、
 /// `crates/foo`) は path 中の `/<dir>/` 一致、絶対は前方一致。`.` / `..` / `./x` は cwd 基準で
 /// 解決してから絶対前方一致 (`outline .` = repo の地図)。無ければ file not found。
-pub(crate) fn outline_dir(file_t: &Table, sym_t: &Table, paths: &HashMap<EntityId, String>, dir_arg: &str, limit: usize) {
+pub(crate) fn outline_dir(file_t: &Table, sym_t: &Table, paths: &Paths, dir_arg: &str, limit: usize) {
     let pref = dir_arg.trim_end_matches('/');
     let (abs, inner) = (format!("{pref}/"), format!("/{pref}/"));
     // cwd 基準の実 dir (`.` を含む) は canonicalize して絶対 prefix にする。index の path は絶対なので
@@ -1846,6 +1868,7 @@ pub(crate) fn outline_dir(file_t: &Table, sym_t: &Table, paths: &HashMap<EntityI
         .filter(|c| c.is_dir())
         .map(|c| format!("{}/", c.to_string_lossy()));
     let mut files: Vec<(&String, EntityId)> = paths
+        .all()
         .iter()
         .filter(|(_, p)| {
             canon.as_deref().is_some_and(|c| p.starts_with(c)) || (!pref.is_empty() && (p.starts_with(&abs) || p.contains(&inner)))
@@ -1937,7 +1960,7 @@ pub fn cmd_stats(args: &[String]) {
     // `stats path:<substr>` — repo の一部だけの確定率 (どこなら確定を信じてよいかが分かる)。
     let filter = o.pos.iter().find_map(|a| a.strip_prefix("path:").filter(|s| !s.is_empty()));
     let rs = match filter {
-        Some(needle) => ResolveStats::of_path(&call_t, &file_paths(&file_t), needle),
+        Some(needle) => ResolveStats::of_path(&call_t, file_paths(&file_t).all(), needle),
         None => ResolveStats::of(&call_t),
     };
     if let Some(needle) = filter {

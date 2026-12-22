@@ -12,6 +12,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   KENNING_AUTO_BAKE: "0"
+  BASE_REV: 85e65351faff096afadbe87aee78440c8a6a2abc # 同じ機械で前後を比べる相手
 
 jobs:
   speed:
@@ -30,6 +31,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo install --path . --locked
+      - name: baseline
+        run: cargo install --git https://github.com/Mutafika/kenning --rev "$BASE_REV" --locked --root "$RUNNER_TEMP/base"
       - uses: taiki-e/install-action@v2
         with:
           tool: ripgrep
@@ -52,7 +55,7 @@ jobs:
         run: |
           python3 bench/speed.py ripgrep=~/speed/ripgrep:rust tokio=~/speed/tokio:rust rust-analyzer=~/speed/rust-analyzer:rust \
             bevy=~/speed/bevy:rust rust=~/speed/rust:rust excalidraw=~/speed/excalidraw:ts vscode=~/speed/vscode:ts \
-            --json speed.json > SPEED.md
+            --base "$RUNNER_TEMP/base/bin/kenning" --json speed.json > SPEED.md
           cat SPEED.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()

@@ -833,6 +833,8 @@ pub(crate) struct Ctx {
 /// 挿入 (eid 採番) は main thread が walk 順どおりに行う (insert_file_facts)。
 #[derive(Default)]
 pub(crate) struct FileFacts {
+    /// 構文として読めなかった (定義も呼び出しも空)。
+    pub(crate) unparsed: bool,
     pub(crate) exports: Vec<languages::Export>,
     pub(crate) loc: u32,
     pub(crate) hash: u32,
@@ -2243,9 +2245,10 @@ pub(crate) fn purge_file(sym_t: &Table, call_t: &Table, file_t: &Table, impl_t: 
 /// 1 ファイルを parse して file 行 + sym 行を挿入し、call-site を `acc.pending` へ持ち越す。
 /// parse 失敗なら false (呼び出し側で skip カウント)。
 pub(crate) fn index_one_file(file_t: &Table, sym_t: &Table, acc: &mut Acc, root: &str, path_s: &str, src: &str) -> bool {
-    let Some(facts) = extract_source(Path::new(path_s), src) else { return false };
+    let facts = extract_source(Path::new(path_s), src);
+    let parsed = !facts.unparsed;
     insert_file_facts(file_t, sym_t, acc, root, path_s, facts);
-    true
+    parsed
 }
 
 /// 1 ファイルを parse して facts を取り出す (thread-safe: db にも acc にも触らない)。parse 失敗は None。
@@ -2393,7 +2396,7 @@ pub(crate) fn extract_file(src: &str) -> Option<FileFacts> {
         return None;
     }
     let file = syn::parse_file(src).ok()?;
-    let mut out = FileFacts { exports: Vec::new(), loc: src.lines().count() as u32, hash: hash_u32(src), syms: Vec::new(), impls: Vec::new(), item_calls: Vec::new(), fields: Vec::new(), gated_mods: Vec::new(), live_mods: Vec::new(), cond_mods: Vec::new(), mod_names: Vec::new(), cfg_uses: Vec::new() };
+    let mut out = FileFacts { loc: src.lines().count() as u32, hash: hash_u32(src), ..Default::default() };
     // file 冒頭の inner attribute (`#![cfg(test)]`) は file 全体に効く。per-file parse では親の
     // `#[cfg(test)] mod x;` が見えないので、これを見ないと test 専用 file の helper が
     // 「test でない symbol」として出てしまう (`tests <name>` と `search test:1` が取りこぼす)。
@@ -2410,19 +2413,22 @@ pub(crate) fn extract_file(src: &str) -> Option<FileFacts> {
 pub(crate) const PARSE_BATCH: usize = 512;
 
 /// `paths` を読んで parse し facts を返す (順序は `paths` と同じ)。parse は syn で tokio 725 files に
-/// 逐次 290ms / 12 thread 72ms。読めない・parse できない file は None。
+/// 逐次 290ms / 12 thread 72ms。読めない file は None。
 pub(crate) fn extract_parallel(paths: &[PathBuf]) -> Vec<Option<FileFacts>> {
     par_map(paths, |p| {
         let src = if lang_of(p) == LANG_RUST { std::fs::read_to_string(p).ok()? } else { read_text_file(p)? };
-        extract_source(p, &src)
+        Some(extract_source(p, &src))
     })
 }
 
-fn extract_source(path: &Path, src: &str) -> Option<FileFacts> {
+/// parse できない file も中身の無い facts で返す。file 表に載せておかないと変更を見張れず、書きかけを
+/// その場で直しても「知らない file」のまま定義が戻らない (dir の mtime は動かない)。
+fn extract_source(path: &Path, src: &str) -> FileFacts {
     match lang_of(path) {
         LANG_RUST => extract_file(src),
         lang => languages::extract(path, src, lang),
     }
+    .unwrap_or_else(|| FileFacts { loc: src.lines().count() as u32, hash: hash_u32(src), unparsed: true, ..Default::default() })
 }
 
 /// `items` を core 数で等分して scoped thread に撒き、結果を **入力順** で返す (出力の決定性は

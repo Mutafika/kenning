@@ -229,7 +229,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
 
     // 5. 追加/変更ファイルを parse して新 sym を挿入 + call-site を持ち越す。
     let mut acc = Acc::default();
-    let mut n_skip = 0u64;
+    let mut unparsed: Vec<&str> = Vec::new();
     for (p, src) in &to_add {
         // 定義を持たない形式は file 行だけ差し替える。
         if !has_symbols(lang_of(Path::new(p))) {
@@ -237,8 +237,12 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
             continue;
         }
         if !index_one_file(&file_t, &sym_t, &mut acc, dir, p, src) {
-            n_skip += 1;
+            unparsed.push(p);
         }
+    }
+    // 書きかけの file の定義は消える。黙って「0 件」と答えると、無くなったのと区別が付かない。
+    for p in unparsed.iter().take(UNPARSED_SHOWN) {
+        eprintln!("# ⚠ {p} does not parse (syntax error?) → its definitions are missing until it does");
     }
     affected_other.extend(acc.other_names);
     languages::insert_exports(&export_t, &acc.exports);
@@ -378,7 +382,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
             n_deleted,
             cur.len() as u64 - n_changed,
             t.elapsed(),
-            n_skip,
+            unparsed.len(),
         );
         eprintln!(
             "  new outgoing calls {} / incoming re-resolved {} / affected names {}",
@@ -502,6 +506,9 @@ pub(crate) fn probe_meta(db: &Database) -> Result<(String, u32, u32), String> {
     Ok((root, built_at, ver))
 }
 
+/// parse できない file の知らせを出す件数。
+const UNPARSED_SHOWN: usize = 3;
+
 /// 増分 update の走査方式。
 pub(crate) enum UpdateScan {
     /// walk して全 file を突き合わせる。`trust_mtime` なら index 時刻より mtime が古い既知 file は読まない。
@@ -541,6 +548,13 @@ pub(crate) enum Gate {
     Stale(Vec<PathBuf>),
 }
 
+/// stat 1 件は 1〜2 µs。これより少なければ thread を起こす方が高い。
+const PAR_STAT_MIN: usize = 1_000;
+
+fn stat_all<R: Send>(paths: &[PathBuf], f: impl Fn(&PathBuf) -> R + Sync) -> Vec<R> {
+    if paths.len() < PAR_STAT_MIN { paths.iter().map(f).collect() } else { par_map(paths, f) }
+}
+
 /// **walk せず** 既知の dir と file を stat するだけで鮮度を判定する。dir の mtime は直下 entry の
 /// 追加 / 削除 / rename で動くので、全既知 dir が index 時刻より古ければ file の集合は不変 — あとは
 /// 既知 file の mtime だけ見れば足りる (tokio: walk 2 回 18ms → stat ~830 件 2ms)。
@@ -551,17 +565,15 @@ pub(crate) fn fs_gate(known: &Known, built_at: u32) -> Gate {
     if known.files.is_empty() {
         return Gate::DirsChanged; // 0 件は walk 側の「root がずれている?」判定に任せる
     }
-    for d in &known.dirs {
-        if mtime_secs(d).is_none_or(|m| m >= built_at) {
-            return Gate::DirsChanged;
-        }
-        if IGNORE_FILES.iter().any(|f| mtime_secs(&d.join(f)).is_some_and(|m| m >= built_at)) {
-            return Gate::DirsChanged;
-        }
+    let dir_changed = |d: &PathBuf| {
+        mtime_secs(d).is_none_or(|m| m >= built_at) || IGNORE_FILES.iter().any(|f| mtime_secs(&d.join(f)).is_some_and(|m| m >= built_at))
+    };
+    if stat_all(&known.dirs, dir_changed).contains(&true) {
+        return Gate::DirsChanged;
     }
     let mut stale = Vec::new();
-    for f in &known.files {
-        match mtime_secs(f) {
+    for (f, mtime) in known.files.iter().zip(stat_all(&known.files, |f| mtime_secs(f))) {
+        match mtime {
             Some(m) if m < built_at => {}
             Some(_) => stale.push(f.clone()),
             None => return Gate::DirsChanged,

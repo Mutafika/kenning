@@ -359,7 +359,7 @@ pub(crate) fn suggest_score_norm(q: &str, d: &str) -> u32 {
     0
 }
 
-pub(crate) fn suggest_similar(sym_t: &Table, paths: &HashMap<EntityId, String>, name: &str) {
+pub(crate) fn suggest_similar(sym_t: &Table, paths: &Paths, name: &str) {
     let lname = name.to_lowercase();
     let tokens = suggest_tokens(&lname);
     let mut best: HashMap<String, (u32, EntityId)> = HashMap::new(); // name → (score, 代表 eid)
@@ -768,7 +768,7 @@ pub(crate) fn direct_callees(call_t: &Table, s: EntityId) -> Vec<EntityId> {
 }
 
 /// sym eid 群を (path, line) 昇順で `path:line<TAB>詳細` 出力 (limit 超は件数明示)。
-pub(crate) fn print_sym_layer(sym_t: &Table, paths: &HashMap<EntityId, String>, eids: &[EntityId], limit: usize, indent: &str) {
+pub(crate) fn print_sym_layer(sym_t: &Table, paths: &Paths, eids: &[EntityId], limit: usize, indent: &str) {
     let mut rows: Vec<(String, u32, EntityId)> = eids
         .iter()
         .map(|&e| (paths.get(&ref_of(sym_t.entity(e).get("file"))).cloned().unwrap_or_default(), num(sym_t.entity(e).get("line")), e))
@@ -941,7 +941,7 @@ struct TestSelection {
 }
 
 impl TestSelection {
-    fn print_rows(&self, sym_t: &Table, paths: &HashMap<EntityId, String>, limit: usize) {
+    fn print_rows(&self, sym_t: &Table, paths: &Paths, limit: usize) {
         for (tag, e) in self.rows.iter().take(limit) {
             println!("  [{tag}] {}", fmt_sym(sym_t, paths, *e));
         }
@@ -951,7 +951,7 @@ impl TestSelection {
     }
 }
 
-fn select_tests(call_t: &Table, sym_t: &Table, paths: &HashMap<EntityId, String>, defs: &[EntityId], follow_value: bool, changed: bool) -> TestSelection {
+fn select_tests(call_t: &Table, sym_t: &Table, paths: &Paths, defs: &[EntityId], follow_value: bool, changed: bool) -> TestSelection {
     // BFS 全層から is_test=1 だけ拾う (depth = 起点からの呼び出し距離)。
     let is_test = |e| {
         let sym = sym_t.entity(e);
@@ -1239,7 +1239,8 @@ pub fn cmd_context(args: &[String]) {
     let Some(db) = open_ro(&o.db) else { std::process::exit(2) };
     let sym_t = db.get_table("sym").unwrap();
     let call_t = db.get_table("call").unwrap();
-    let paths = file_paths(&db.get_table("file").unwrap());
+    let file_t = db.get_table("file").unwrap();
+    let paths = file_paths(&file_t);
     let narrow = Narrow::parse(&o.pos[1..]);
     let defs = narrow.defs(&sym_t, &paths, name);
     if defs.is_empty() {

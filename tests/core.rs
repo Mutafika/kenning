@@ -3262,6 +3262,45 @@ fn deeply_nested_files_do_not_abort_the_index() {
     for name in ["normal", "chain_ok", "parens_ok", "flat"] {
         assert!(query(&["def", name], &db).contains(&format!("fn {name}")), "{name}");
     }
+    // 増分 update は main thread で読む。上限ぎりぎりの深さでも落ちない
+    write_files(&dir, &[("src/chain_ok.rs", &chain(290).replace("fn f", "fn chain_edited"))]);
+    let out = kenning().arg("update").arg(&db).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(query(&["def", "chain_edited"], &db).contains("fn chain_edited"));
+}
+
+/// 書きかけ (文法エラー) の間に 1 度引いても、その場で直せば定義が戻る。消えている間は理由を言う。
+#[test]
+fn a_file_fixed_in_place_after_a_syntax_error_comes_back() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let lib = dir.join("src/lib.rs");
+    write_files(&dir, &[
+        ("Cargo.toml", "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("src/lib.rs", "pub fn before() {}\n"),
+    ]);
+    // dir も file も index より古くしておく (同じ秒の変更は「dir が変わった」扱いで walk に回り、不具合が隠れる)
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let age = |p: &std::path::Path| std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+    let settle = || [&dir, &dir.join("src"), &dir.join("Cargo.toml"), &lib].iter().for_each(|p| age(p));
+    settle();
+    index(&dir, &db);
+    let ask = |name: &str| {
+        let out = kenning().args(["def", name, "--db"]).arg(&db).env("KENNING_AUTO_BAKE", "0").output().unwrap();
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    std::fs::write(&lib, "pub fn before( {\n").unwrap();
+    let (out, err) = ask("before");
+    assert!(out.contains("0 symbols") && err.contains("lib.rs does not parse"), "{out}{err}");
+    // 書きかけのまま時間が経ってから直す
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    settle();
+    ask("before");
+    std::fs::write(&lib, "pub fn before() {}\npub fn after() {}\n").unwrap();
+    for name in ["before", "after"] {
+        let (out, err) = ask(name);
+        assert!(out.contains(&format!("fn {name}")), "{out}{err}");
+    }
 }
 
 /// 囲む定義の無いコールバック (`describe` / `forEach`) の引数と局所変数も、同名の import を隠す。

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """kenning と rg の速さを、規模の違う repo で測る。結果は markdown (stdout) と生データ (--json)。
 
-使い方: python3 bench/speed.py <名前>=<repo の dir>:<rust|ts> ... [--json out.json]
+使い方: python3 bench/speed.py <名前>=<repo の dir>:<rust|ts> ... [--json out.json] [--base <比べる古い kenning>]
 公平さのために:
   - 名前は固定 seed で選んだ 30 個。呼び出しの多い名前だけを選ばない
   - rg には言語の絞り込みを付ける (対象の言語の file だけを読む = rg に一番有利な形)
@@ -95,14 +95,21 @@ def measure(name, root, lang):
 
     # 1. 「誰が呼ぶ?」を交互に
     cmds = {"kenning": lambda n: [K, "callers", n], "rg": lambda n: rg_calls([n], lang)}
+    envs = dict.fromkeys(cmds, ENV)
+    if BASE:  # 版ごとに索引の形式が違うので db を分ける
+        base_db = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), f"base-{name}.db")
+        run([BASE, "index", ".", "--db", base_db])
+        cmds["base"], envs["base"] = (lambda n: [BASE, "callers", n]), dict(ENV, KENNING_DB=base_db)
     q = {k: [] for k in cmds}
     for rep in range(-WARMUP, REPS):
         for n in names:
             for k, argv in cmds.items():
-                x = run(argv(n))
+                x = run(argv(n), envs[k])
                 if rep >= 0:
                     q[k].append(x)
     r["callers"] = {k: {"med": med([x[0] for x in v]), "p95": p95([x[0] for x in v]), "cpu": med([x[1] for x in v]), "rss": max(x[2] for x in v)} for k, v in q.items()}
+
+    cmds.pop("base", None)
 
     # 2. 内訳: 起動だけ / 変更確認なし / 普段
     nostale = dict(ENV, KENNING_NO_STALE="1")
@@ -166,6 +173,11 @@ def report(rs):
     for r in rs:
         k, g = r["callers"]["kenning"], r["callers"]["rg"]
         p(f"| {r['name']} ({r['lang']}) | {r['files']:,} | {r['mb']:.0f} MB | {f(k['med'])} ms | {f(k['p95'])} ms | {f(g['med'])} ms | {f(g['p95'])} ms | **{g['med'] / k['med']:.1f}×** | {f(k['cpu'])} ms | {f(g['cpu'])} ms |")
+    if BASE:
+        p(f"\n### Against {out(BASE, '--version').strip()} (same machine, same run)\n\n| repo | before | now | before / now |\n|---|---|---|---|")
+        for r in rs:
+            b, k = r["callers"]["base"], r["callers"]["kenning"]
+            p(f"| {r['name']} | {f(b['med'])} ms | {f(k['med'])} ms | **{b['med'] / k['med']:.1f}×** |")
     p(f"\n## What breaks if X changes?\n\nUp to {IMPACT_QUESTIONS} of the same names, widest impact first (at most {IMPACT_MAX_SYMS} symbols). ripgrep gets the names to follow for free, and reading or thinking")
     p("time is not counted. *one by one* = one search per name. *batched* = one search per depth, with all names in one pattern.\n")
     p("| repo | name | affected | kenning, 1 command | rg one by one | rg batched |\n|---|---|---|---|---|---|")
@@ -185,9 +197,14 @@ def report(rs):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    js = args.pop(args.index("--json") + 1) if "--json" in args else None
-    js = js and os.path.abspath(js)
-    args = [a for a in args if a != "--json"]
+    def option(flag):
+        if flag not in args:
+            return None
+        i = args.index(flag)
+        args.pop(i)
+        return os.path.abspath(args.pop(i))
+
+    js, BASE = option("--json"), option("--base")
     K, RG, TRUE = (shutil.which(c) or sys.exit(f"{c} not found") for c in ("kenning", "rg", "true"))
     rs = []
     for a in args:
