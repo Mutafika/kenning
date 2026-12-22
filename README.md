@@ -42,8 +42,8 @@ The Rust-specific analysis and benchmarks below use syn and optionally rust-anal
 
 AI coding agents explore code with `grep` + reading whole files. That works, but it burns
 tokens: *"what breaks if I change X?"* becomes a recursive chain of greps and reads —
-hundreds of tool calls for a single question (1,322 on enchudb, measured below). kenning's
-`impact` answers it from a pre-baked graph in one reply: **32–74× fewer bytes** across the
+hundreds of tool calls for a single question (1,313 on enchudb, measured below). kenning's
+`impact` answers it from a pre-baked graph in one reply: **37–72× fewer bytes** across the
 benchmark corpora, and the deeper the question the wider the gap.
 
 The classic precise answer is a language server — but rust-analyzer runs resident at
@@ -251,8 +251,13 @@ wrong:
 
 Run it yourself: `./bench/corpus.sh && ./bench/run.sh` — pinned corpora (tokio @ tokio-1.43.0),
 fixed random seed, methodology self-described next to every table. Full output:
-[bench/RESULTS.md](bench/RESULTS.md) (re-measured on v0.5.1, 2026-09-29). Resolution accuracy
-has its own suite: `kenning bench infer` (in a freshly baked repo).
+[bench/RESULTS.md](bench/RESULTS.md) (v0.8.1 on a GitHub Actions Linux runner, 2026-12-22; the `bench` workflow reruns it). Resolution
+accuracy has its own suite: `kenning bench infer` (in a freshly baked repo).
+
+**TypeScript, checked against the compiler** ([bench/VS-TSC.md](bench/VS-TSC.md), `./bench/vs-tsc.sh`): on
+excalidraw and hono, kenning confirmed 14,264 calls and **0** went to a different target than the TypeScript
+compiler's. Of the calls the compiler resolves inside the repo, kenning confirms 82 % on excalidraw and 74 % on
+hono. Nearly all the rest are listed as candidates (3 % on hono are not listed).
 
 **Real agents, not models** ([bench/AGENT-AB.md](bench/AGENT-AB.md), `./bench/agent-ab.sh`): the byte
 ratios below model the grep route. To check what an agent actually gains, headless Claude (Opus) solved
@@ -263,34 +268,32 @@ was identical** — grep-only Opus also found all 25 `JoinSet::spawn` call sites
 with the widest gap on "which tests reach this" (grep: $0.65 / 122 s, kenning: $0.23–0.27 / ~50 s).
 A 1.5 KB tool guide beat the full 15 KB CLAUDE.md, which costs input tokens on every turn.
 
-| Suite | tokio (770 files) | ripgrep (207 files) | enchudb (354 files) | What it measures |
+| Suite | tokio (770 files) | ripgrep (207 files) | enchudb (352 files) | What it measures |
 |---|---|---|---|---|
-| **agent** — bytes to answer "who calls X?" | **3.6×** less, 13 calls → 1 | **1.4×** less, 3 calls → 1 | **14.3×** less, 60 calls → 1 | 20 fixed questions, grep-route modeled *optimistically* (lower bound) vs actual `callers` output |
-| **beyond** — "what breaks if I change X?" (`impact`) | **72×**, 1,226 calls → 1 | **33×**, 12 calls → 1 | **74×**, 1,372 calls → 1 | transitive-caller BFS: grep route = the manual grep+read recursion an agent actually performs |
-| **quality** — grep noise on 100 random symbols | median 33 % | median 33 % | median 29 % | share of `\bname\(` hits that are defs/comments/strings/other symbols — rows an agent reads for nothing |
-| **micro** — warm query latency | 166 ns – 4.0 µs | 166 ns – 1.6 µs | 125 ns – 3.7 µs | faceted counts, def lookup, precise reverse-edge callers |
+| **agent** — bytes to answer "who calls X?" | **3.6×** less, 13 calls → 1 | **1.4×** less, 3 calls → 1 | **12.3×** less, 56 calls → 1 | 20 fixed questions, grep-route modeled *optimistically* (lower bound) vs actual `callers` output |
+| **beyond** — "what breaks if I change X?" (`impact`) | **72×**, 1,226 calls → 1 | **37×**, 12 calls → 1 | **68×**, 1,313 calls → 1 | transitive-caller BFS: grep route = the manual grep+read recursion an agent actually performs |
+| **quality** — grep noise on 100 random symbols | median 33 % | median 33 % | median 32 % | share of `\bname\(` hits that are defs/comments/strings/other symbols — rows an agent reads for nothing |
+| **micro** — warm query latency | 130 ns – 5.1 µs | 180 ns – 2.9 µs | 130 ns – 4.3 µs | faceted counts, def lookup, precise reverse-edge callers |
 
 The same suite also measures the other non-search queries: `impls` (go-to-implementation)
-10.6–23.4×, `outline` (structure without reading the file) 5–80× on source files (enchudb's 918 KB
-`engine.rs` compresses 80×, tokio's 143 KB CHANGELOG 30×; ripgrep's `raw.csv` test data hits
-1,000×+, which says more about CSV than about kenning), `def` (hover: location + signature + doc line) 6.1–11.6×. Faceted queries
+10.5–23.2×, `outline` (structure without reading the file) 5–74× on source files (enchudb's 910 KB
+`engine.rs` compresses 74×, tokio's 143 KB CHANGELOG 29×; ripgrep's `raw.csv` test data hits
+850×+, which says more about CSV than about kenning), `def` (hover: location + signature + doc line) 6.1–8.3×. Faceted queries
 have no grep equivalent at all — they run in µs and are reported as a capability, not a ratio.
 Note the pattern:
 **the deeper the question, the bigger the win** — on ripgrep, plain who-calls is only 1.4×
-but transitive impact is 33×, because the grep route multiplies per BFS hop.
+but transitive impact is 37×, because the grep route multiplies per BFS hop.
 
 The spread is the honest story: the advantage scales with how widely symbols are called.
 ripgrep — small and famously well-factored — is the floor (1.4×, median symbol called from
-3 sites); enchudb's hot symbols (60 sites) show 14.3×. Worst cases are where grep drowns
-hardest: `tmp` in enchudb = 560 grep hits spread over dozens of same-named per-file test helpers —
-kenning pins 498 of them to the helper each call actually reaches.
+3 sites); enchudb's hot symbols (56 grep-route calls) show 12.3×.
 
 **Text search vs `rg`** (the `text` suite, same run): 20 high-frequency terms per corpus, the
 same word handed to both engines. Hit counts are **identical on 65 of 80** questions, and every
 difference falls under one of two documented rules — kenning does not index generated lock files
 or anything over 1 MiB (12 questions where it reports fewer), and `rg` stops at the first NUL byte
 while kenning reads the file whole (3 questions on ripgrep's `sherlock-nul.txt`, where kenning
-reports more). Wall clock is the same order: rg 6.8–15.2 ms vs text 5.2–22.3 ms across the four
+reports more). `text` is slower: rg 5.7–8.2 ms vs 7.2–23.1 ms across the four
 corpora, with every kenning row additionally carrying its enclosing function, heading path or
 TOML table. This is the suite behind the claim that you can stop reaching for grep inside a Rust
 repo — before it, that was the one claim here with no measurement under it.
@@ -326,8 +329,8 @@ its structural matches equal kenning's confirmed ∪ candidate sets almost exact
 (tokio `registration` 89 → 91+21, `unbounded_channel` 30 → 66 — kenning is *ahead* by the calls written
 inside macro arguments, which tree-sitter's three patterns cannot reach; the confirmed side is
 SCIP/rust-analyzer-backed) — an independent cross-validation that
-call-site detection is complete. The differences: median 58–290 ms per question (repo walk, three
-call-shape patterns the user must enumerate) vs 5–12 ms (indexed), and no name resolution —
+call-site detection is complete. The differences: median 174–704 ms per question (repo walk, three
+call-shape patterns the user must enumerate) vs 4–10 ms (indexed), and no name resolution —
 it cannot say *which* definition a call belongs to, and has no impact/path/faceted/cross-repo.
 
 - Index build (syn layer, no SCIP, measured 2026-10-05, median of 3): enchudb 322 files / 5,573 symbols / 65,719
@@ -335,17 +338,17 @@ it cannot say *which* definition a call belongs to, and has no impact/path/facet
 - Incremental update after a one-file edit: **5–21 ms** (median: 4.8 on kenning's 31 files and
   enchudb's 297, 12.6 on ripgrep's 207, 20.8 on tokio's 770). The per-query freshness check (a
   dir-gated stat-walk) costs 0.8–4.4 ms; a whole `callers` query, process start included, is
-  5–10 ms (bench medians 2026-10-05: kenning 5.3, ripgrep 6.2, tokio 7.8, enchudb 9.6 ms — `rg` answering
-  the same questions takes 8.3–15.2 ms, so the speed is a tie and the difference is what comes back).
+  4–10 ms (bench medians, v0.8.1 on Linux: kenning 3.9, ripgrep 4.7, tokio 6.4, enchudb 9.9 ms — `rg` answering
+  the same questions takes 5.0–8.2 ms, so the speed is a tie and the difference is what comes back).
 - `bake`: one rust-analyzer batch run, then **zero** resident memory. Measured: ripgrep 7 s /
   1.1 GB, tokio 28 s / 2.0 GB, enchudb 46 s / 2.3 GB. **In-repo confirmation rate** (calls into
   std / dependency crates are excluded from the denominator — see below) before → after:
-  tokio 33.3 % → 70.8 %, ripgrep 62.0 % → 92.7 % (both `features = "all"`), enchudb
+  tokio 33.3 % → 71.1 %, ripgrep 62.0 % → 92.8 % (both `features = "all"`), enchudb
   34.9 % → 89.5 % — enchudb bakes with *default* features because `features = "all"` stalls
   past the timeout there, exactly the fallback the cap exists for. Without a bake, the syn
-  layer's written-type inference and Rust's scoping rules now reach (bench infer, v0.6.2):
-  **ripgrep 62.0 %** (bake 92.7 %), **enchudb 34.9 %** (89.5 %), **tokio 33.3 %** (70.8 %) — with
-  zero wrong confirmations on all of them (and on kenning itself). tokio stays low because much of it is generic, macro-generated or
+  layer's written-type inference and Rust's scoping rules now reach (bench infer, v0.8.1):
+  **ripgrep 62.0 %** (bake 92.8 %), **enchudb 34.9 %** (89.5 %), **tokio 33.3 %** (71.1 %) — with
+  zero wrong confirmations on all of them. tokio stays low because much of it is generic, macro-generated or
   cfg-switched, exactly where a syn layer that must not guess has to stay silent. What it
   drops stays as a located candidate.
 

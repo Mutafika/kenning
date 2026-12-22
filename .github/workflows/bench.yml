@@ -3,8 +3,6 @@ name: bench
 # 手元の負荷に左右されない計測。結果は artifact と job summary に出る (repo への反映は人が見てから)。
 on:
   workflow_dispatch:
-  push:
-    branches: [bench-cloud]
 
 permissions:
   contents: read
