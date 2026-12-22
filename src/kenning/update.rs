@@ -221,7 +221,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
         let f = file_t.entity(*eid);
         let path = txt(f.get("path"));
         config_changed |= languages::is_ts_config(Path::new(&path));
-        removed_ts.extend(Some(path).filter(|_| num(f.get("lang")) == LANG_TS));
+        removed_ts.extend((num(f.get("lang")) == LANG_TS).then_some(path));
         let names = if num(f.get("lang")) == LANG_RUST { &mut affected } else { &mut affected_other };
         purge_file(&sym_t, &call_t, &file_t, impl_t.as_ref(), field_t.as_ref(), *eid, names);
         languages::purge_exports(&export_t, *eid, &mut affected_other);
