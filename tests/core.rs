@@ -3240,6 +3240,30 @@ func hitValue() { if let close = close() { } }
     assert!(query(&["callers", "stop"], &db).contains("0 confirmed"));
 }
 
+/// 異常に深い入れ子の file が 1 つあっても index は最後まで進み、普通の file はそのまま引ける。
+#[test]
+fn deeply_nested_files_do_not_abort_the_index() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    let chain = |n: usize| format!("pub fn f(x: u32) {{ if x == 0 {{ target() }} {} }}\n", "else if x == 1 { target() } ".repeat(n));
+    let parens = |n: usize| format!("pub fn g() {{ let _ = {}target(){}; }}\n", "(".repeat(n), ")".repeat(n));
+    // 別々の if が並ぶだけの長い file は深くない
+    let flat = format!("pub fn flat(x: u32) {{ {} target() }}\n", "if x == 0 {} else if x == 1 {} else {}\n".repeat(1_000));
+    write_files(&dir, &[
+        ("Cargo.toml", "[package]\nname = \"deep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("src/lib.rs", "pub fn target() {}\npub fn normal() { target() }\n"),
+        ("src/chain_deep.rs", &chain(6_000)),
+        ("src/chain_ok.rs", &chain(200).replace("fn f", "fn chain_ok")),
+        ("src/parens_deep.rs", &parens(3_000)),
+        ("src/parens_ok.rs", &parens(200).replace("fn g", "fn parens_ok")),
+        ("src/flat.rs", &flat),
+    ]);
+    index(&dir, &db);
+    for name in ["normal", "chain_ok", "parens_ok", "flat"] {
+        assert!(query(&["def", name], &db).contains(&format!("fn {name}")), "{name}");
+    }
+}
+
 /// 囲む定義の無いコールバック (`describe` / `forEach`) の引数と局所変数も、同名の import を隠す。
 #[test]
 fn callback_bindings_hide_imports_outside_any_definition() {

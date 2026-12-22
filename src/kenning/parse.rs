@@ -2334,7 +2334,64 @@ pub(crate) fn file_imports(items: &[syn::Item]) -> HashMap<String, (String, Stri
     out
 }
 
+/// syn の parse / 走査 / drop は入れ子の深さだけ再帰する。これを超える file は構文としては読まない
+/// (rustc の tests/ui に `else if` 5,204 段と入れ子 2,005 段の file があり、1 つで process ごと落ちていた)。
+/// rust-lang/rust 1.83 の 31,394 file でも、この種のテスト用 file を除けば 105 段まで。
+const MAX_NESTING: usize = 300;
+/// parse する thread のスタック。触った分しか実メモリを使わない。
+const WORKER_STACK: usize = 64 << 20;
+
+/// 括弧の深さ + `else if` の連なり (構文木ではどちらも入れ子) が `MAX_NESTING` を超えるか。
+fn too_deep(src: &str) -> bool {
+    // ほぼ全部の file はここで終わる。文字列やコメントの中も数えるので、超えた時だけ token で数え直す。
+    let (mut depth, mut max) = (0usize, 0usize);
+    for b in src.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if max + src.matches("else").take(MAX_NESTING + 1).count() <= MAX_NESTING {
+        return false;
+    }
+    use proc_macro2::{Delimiter, TokenTree};
+    let Ok(tokens) = src.parse::<proc_macro2::TokenStream>() else { return false }; // syn も同じ所で諦める
+    struct Level {
+        tokens: proc_macro2::token_stream::IntoIter,
+        base: usize,
+        chain: usize,
+        after_block: bool,
+    }
+    let level = |tokens: proc_macro2::TokenStream, base| Level { tokens: tokens.into_iter(), base, chain: 0, after_block: false };
+    let mut stack = vec![level(tokens, 0)];
+    while let Some(top) = stack.last_mut() {
+        let Some(t) = top.tokens.next() else {
+            stack.pop();
+            continue;
+        };
+        if std::mem::take(&mut top.after_block) {
+            top.chain = if matches!(&t, TokenTree::Ident(i) if i == "else") { top.chain + 1 } else { 0 };
+        }
+        if let TokenTree::Group(g) = t {
+            top.after_block = g.delimiter() == Delimiter::Brace;
+            let base = top.base + top.chain + 1;
+            if base > MAX_NESTING {
+                return true;
+            }
+            stack.push(level(g.stream(), base));
+        }
+    }
+    false
+}
+
 pub(crate) fn extract_file(src: &str) -> Option<FileFacts> {
+    if too_deep(src) {
+        return None;
+    }
     let file = syn::parse_file(src).ok()?;
     let mut out = FileFacts { exports: Vec::new(), loc: src.lines().count() as u32, hash: hash_u32(src), syms: Vec::new(), impls: Vec::new(), item_calls: Vec::new(), fields: Vec::new(), gated_mods: Vec::new(), live_mods: Vec::new(), cond_mods: Vec::new(), mod_names: Vec::new(), cfg_uses: Vec::new() };
     // file 冒頭の inner attribute (`#![cfg(test)]`) は file 全体に効く。per-file parse では親の
@@ -2374,7 +2431,11 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync)
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, items.len().max(1));
     let chunk = items.len().div_ceil(n).max(1);
     std::thread::scope(|sc| {
-        let hs: Vec<_> = items.chunks(chunk).map(|c| sc.spawn(|| c.iter().map(&f).collect::<Vec<_>>())).collect();
+        let worker = || std::thread::Builder::new().stack_size(WORKER_STACK);
+        let hs: Vec<_> = items
+            .chunks(chunk)
+            .map(|c| worker().spawn_scoped(sc, || c.iter().map(&f).collect::<Vec<_>>()).expect("cannot start a worker thread"))
+            .collect();
         hs.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
     })
 }
