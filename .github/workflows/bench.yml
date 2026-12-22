@@ -1,0 +1,90 @@
+name: bench
+
+# 手元の負荷に左右されない計測。結果は artifact と job summary に出る (repo への反映は人が見てから)。
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench-cloud]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  KENNING_AUTO_BAKE: "0"
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, host: "GitHub Actions, macOS arm64" }
+          - { os: ubuntu-latest, host: "GitHub Actions, Linux x86_64" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      KENNING_BENCH_HOST: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-analyzer, rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --path . --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: ripgrep
+      - run: npm install -g @ast-grep/cli
+      - run: ./bench/corpus.sh
+      - name: bake
+        run: |
+          set -e
+          D=~/.cache/kenning-bench
+          (cd $D/tokio && kenning bake)
+          (cd $D/ripgrep && kenning bake)
+          (cd $D/enchudb && KENNING_BAKE_DEFAULT_FEATURES=1 kenning bake)
+          kenning bake
+      - name: confirmed calls vs rust-analyzer
+        run: |
+          set -e
+          mkdir -p out
+          for r in tokio ripgrep enchudb; do
+            echo "## $r"
+            (cd ~/.cache/kenning-bench/$r && kenning bench infer)
+          done | tee out/infer.md
+      - run: ./bench/run.sh && cp bench/RESULTS.md out/
+      - name: repeat the wall-clock suite
+        run: |
+          for i in 1 2 3 4 5; do
+            for r in tokio ripgrep enchudb; do
+              echo "$r $i: $(cd ~/.cache/kenning-bench/$r && kenning bench agent | grep 'wall-clock median')"
+            done
+          done | tee out/wall.txt
+      - run: cat out/wall.txt out/infer.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-${{ matrix.os }}
+          path: out
+
+  typescript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo install --path . --locked
+      - run: ./bench/vs-tsc.sh 2> >(tee vs-tsc.log >&2)
+      - run: cat bench/VS-TSC.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: typescript
+          path: |
+            bench/VS-TSC.md
+            vs-tsc.log
