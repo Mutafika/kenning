@@ -100,17 +100,7 @@ pub(crate) fn find_ra() -> Option<String> {
     })
 }
 
-/// `/usr/bin/time -l` の統計 (別ファイルに逃がしたもの) から peak RSS を MB で拾う。
-pub(crate) fn parse_peak_mb(stats: &str) -> Option<u64> {
-    stats
-        .lines()
-        .find(|l| l.contains("maximum resident set size"))
-        .and_then(|l| l.trim().split(' ').next())
-        .and_then(|n| n.parse::<u64>().ok())
-        .map(|b| b / 1_048_576)
-}
-
-/// 待ち終えた子 process の peak RSS (MB)。`/usr/bin/time` が無い環境 (素の Linux) 用。bake の子で一番
+/// 待ち終えた子 process の peak RSS (MB)。time(1) は挟まない (`-l` は BSD だけで、GNU time では起動に失敗する)。bake の子で一番
 /// 大きいのは rust-analyzer なので、それの peak になる。ru_maxrss の単位は Linux が KB、macOS が byte。
 #[cfg(unix)]
 fn children_peak_mb() -> Option<u64> {
@@ -263,11 +253,7 @@ pub fn run_bake(dir: &str) {
     // ── SCIP 生成 (features=all を --config-path で注入。Cargo.toml は触らない) ──
     let scip_path = format!("{}.scip", db.trim_end_matches(".db"));
     let cfg_path = format!("{}.racfg.json", db.trim_end_matches(".db"));
-    // time(1) の統計は -o で別ファイルへ逃がす。子の stderr を汚さない = 失敗時に
-    // rust-analyzer の panic/error がそのまま読める (末尾 5 行が time のフッターに潰されない)。
-    let stats_path = format!("{}.time", db.trim_end_matches(".db"));
     let err_path = format!("{db}.ra-err"); // `<db>.` prefix = cache prune の道連れ対象
-    let use_time = std::path::Path::new("/usr/bin/time").exists();
     // features=all が timeout / 失敗した repo は marker を残し、次回から default で焼く (毎回 15 分払わない)。
     let default_marker = format!("{db}.bake-default");
     let timeout = std::env::var("KENNING_BAKE_TIMEOUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(BAKE_TIMEOUT_SECS);
@@ -308,14 +294,7 @@ pub fn run_bake(dir: &str) {
             "# bake: rust-analyzer scip {} (features={}) — peak ~{:.1}GB / tens of seconds to minutes (limit {timeout}s), nothing resident",
             bake_s, if all { "all" } else { "default" }, needed_mb as f64 / 1024.0
         );
-        let _ = std::fs::remove_file(&stats_path);
-        let mut cmd = if use_time {
-            let mut c = std::process::Command::new("/usr/bin/time");
-            c.args(["-l", "-o", &stats_path, &ra]);
-            c
-        } else {
-            std::process::Command::new(&ra)
-        };
+        let mut cmd = std::process::Command::new(&ra);
         cmd.args(["scip", &bake_s, "--output", &scip_tmp]);
         if all || !rustflags.is_empty() {
             cmd.args(["--config-path", &cfg_path]);
@@ -333,7 +312,7 @@ pub fn run_bake(dir: &str) {
         };
         let errs = std::fs::read_to_string(&err_path).unwrap_or_default();
         let _ = std::fs::remove_file(&err_path);
-        peak_mb = std::fs::read_to_string(&stats_path).ok().and_then(|s| parse_peak_mb(&s)).or_else(children_peak_mb).unwrap_or(0);
+        peak_mb = children_peak_mb().unwrap_or(0);
         let Some(status) = status else {
             eprintln!(
                 "# ⚠ rust-analyzer did not finish in {timeout}s (features={}) → stopped it. Likely a heavy build script in an optional dep, or stuck waiting on the proc-macro server",
@@ -395,7 +374,6 @@ pub fn run_bake(dir: &str) {
         std::process::exit(1);
     }
     let _ = std::fs::remove_file(&cfg_path);
-    let _ = std::fs::remove_file(&stats_path);
     // 成功した組だけを置き換える (.scip → 記録の順)
     if std::fs::rename(&scip_tmp, &scip_path).is_err() || std::fs::rename(&src_tmp, scip_src_path(&scip_path)).is_err() {
         eprintln!("# bake failed: cannot replace the .scip ({scip_path})");

@@ -7,7 +7,7 @@ OUT="$PWD/bench/VS-TSC.md"
 TS_VERSION=5.9.2
 mkdir -p "$D"
 get() { # $1=名前 $2=tag $3=repo
-    [ -d "$D/$1" ] || git clone --quiet --depth 1 --branch "$2" "https://github.com/$3" "$D/$1"
+    [ -d "$D/$1" ] || git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$2" "https://github.com/$3" "$D/$1"
 }
 get excalidraw v0.18.0 excalidraw/excalidraw
 get hono v4.10.0 honojs/hono

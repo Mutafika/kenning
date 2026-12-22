@@ -3240,6 +3240,41 @@ func hitValue() { if let close = close() { } }
     assert!(query(&["callers", "stop"], &db).contains("0 confirmed"));
 }
 
+/// 囲む定義の無いコールバック (`describe` / `forEach`) の引数と局所変数も、同名の import を隠す。
+#[test]
+fn callback_bindings_hide_imports_outside_any_definition() {
+    let dir = tmp();
+    let db = tmp().join("k.db");
+    write_files(&dir, &[
+        ("src/a.ts", "export function save() {}\n"),
+        ("src/a.test.ts", r#"import { save } from './a'
+;[save, other].forEach((save) => {
+  describe('param', () => {
+    it('hidden param', () => { save() })
+  })
+})
+describe('local', () => {
+  const save = () => {}
+  it('own helper', () => { save() })
+})
+describe('destructured', () => {
+  const { save } = make()
+  it('hidden local', () => { save() })
+})
+for (const save of [other]) { save() }
+describe('import', () => {
+  it('hit', () => { save() })
+})
+save()
+"#),
+    ]);
+    index(&dir, &db);
+    let out = query(&["callers", "save", "path:src/a.ts"], &db);
+    assert!(out.contains("in it(hit)\t") && out.contains("a.test.ts:19"), "{out}");
+    assert!(!out.contains("hidden") && !out.contains("a.test.ts:15"), "{out}");
+    assert!(query(&["callers", "save", "path:src/a.test.ts"], &db).contains("in it(own helper)\t"));
+}
+
 #[test]
 fn ts_and_swift_test_discovery_covers_common_runners() {
     let dir = tmp();

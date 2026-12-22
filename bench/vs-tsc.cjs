@@ -35,7 +35,7 @@ function compilerTruth() {
       if (name) {
         let s = checker.getSymbolAtLocation(name);
         if (s && s.flags & ts.SymbolFlags.Alias) s = checker.getAliasedSymbol(s);
-        const decls = (s?.declarations || []).filter(d => d.name || ts.isFunctionDeclaration(d));
+        const decls = (s?.declarations || []).filter(d => d.name || ts.isFunctionDeclaration(d) || ts.isExportAssignment(d));
         const key = `${sf.fileName}:${sf.getLineAndCharacterOfPosition(name.getStart(sf)).line + 1}`;
         if (!truth.has(key)) truth.set(key, []);
         truth.get(key).push({

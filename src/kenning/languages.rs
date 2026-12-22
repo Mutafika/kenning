@@ -368,6 +368,15 @@ fn inherits_test_case(node: Node<'_>, src: &str) -> bool {
     false
 }
 
+/// 囲む定義の無いコールバック (`describe(…, () => { … })`) の中なら、その行。中の定義は外から見えない。
+fn callback_line(node: Node<'_>) -> Option<usize> {
+    let mut cur = node.parent()?;
+    while !matches!(cur.kind(), "arrow_function" | "function_expression") {
+        cur = cur.parent()?;
+    }
+    Some(cur.start_position().row + 1)
+}
+
 fn declaration(node: Node<'_>, src: &str, lang: u32, scope: Scope, syms: &[RawSym]) -> Option<RawSym> {
     let method = if scope.container.is_some() { K_METHOD } else { K_FN };
     let mut body = field(node, "body");
@@ -467,6 +476,7 @@ fn declaration(node: Node<'_>, src: &str, lang: u32, scope: Scope, syms: &[RawSy
     let module = match scope.owner {
         Some(i) => syms[i].name.clone(),
         None if in_object => "object".into(),
+        None if container.is_empty() => callback_line(node).map(|l| format!("callback:{l}")).unwrap_or_default(),
         None => String::new(),
     };
     Some(RawSym {
@@ -502,16 +512,22 @@ pub(super) fn extract(path: &Path, src: &str, lang: u32) -> Option<FileFacts> {
     let mut locals = HashMap::<&str, Vec<(Span, Option<String>)>>::new();
     let mut stack = vec![(root, Scope::default())];
     while let Some((node, mut scope)) = stack.pop() {
-        // 別名 import の展開前に、同じ綴りの引数と局所変数をスコープ内だけ除く。
-        if scope.owner.is_some() {
+        let outer = scope;
+        let test = lang == LANG_TS && node.kind() == "call_expression" && scope.owner.is_none();
+        let test_sym = test.then(|| ts_test(node, src)).flatten();
+        let is_runner = test_sym.is_some();
+        let sym = test_sym.or_else(|| declaration(node, src, lang, scope, &out.syms));
+        // 別名 import の展開前に、同じ綴りの引数と局所変数をスコープ内だけ除く。`describe(…, () => …)` や
+        // `forEach(x => …)` の中は囲む定義が無くても局所。そこで定義として拾った物は隠さない。
+        let local = outer.owner.is_some()
+            || sym.is_none()
+                && (matches!(node.kind(), "for_in_statement" | "catch_clause") || block_span(node).is_some_and(|r| r != root.byte_range()));
+        if local {
             for (name, span) in bindings(node, src, lang) {
                 locals.entry(name).or_default().push((span, None));
             }
         }
-        let test = lang == LANG_TS && node.kind() == "call_expression" && scope.owner.is_none();
-        let test_sym = test.then(|| ts_test(node, src)).flatten();
-        let is_runner = test_sym.is_some();
-        if let Some(sym) = test_sym.or_else(|| declaration(node, src, lang, scope, &out.syms)) {
+        if let Some(sym) = sym {
             let i = out.syms.len();
             if !sym.module.is_empty()
                 && node.kind() != "method_definition"

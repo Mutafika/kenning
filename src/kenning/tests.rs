@@ -631,13 +631,6 @@ use super::*;
     }
 
     #[test]
-    fn peak_mb_from_time_stats_file() {
-        let stats = "        0.53 real         0.31 user         0.11 sys\n          2598292024  maximum resident set size\n                   0  average shared memory size\n";
-        assert_eq!(parse_peak_mb(stats), Some(2477));
-        assert_eq!(parse_peak_mb("no stats here\n"), None);
-    }
-
-    #[test]
     fn ra_error_lines_picks_panic_not_time_footer() {
         // 実例 (#3): panic は stderr の先頭側、time の統計は末尾 → 末尾 5 行では真因が消える。
         let errs = "\
