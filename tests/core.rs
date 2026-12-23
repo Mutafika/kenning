@@ -3303,6 +3303,28 @@ fn a_file_fixed_in_place_after_a_syntax_error_comes_back() {
     }
 }
 
+/// 辿る数が増えると途中から索引を組んで引く。長い鎖の端から端まで、どの向きに辿っても抜けない。
+#[test]
+fn long_call_chains_are_followed_to_the_end() {
+    const N: usize = 40;
+    let dir = tmp();
+    let db = dir.join("k.db");
+    let mut src: String = (1..N).map(|i| format!("pub fn step_{i}() {{ step_{}() }}\n", i - 1)).collect();
+    src.push_str(&format!("pub fn step_0() {{}}\n#[test]\nfn chain_test() {{ step_{}() }}\n", N - 1));
+    write_files(&dir, &[("Cargo.toml", "[package]\nname = \"chain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"), ("src/lib.rs", &src)]);
+    index(&dir, &db);
+    let has = |out: &str, i: usize| out.contains(&format!("fn step_{i}  "));
+    let impact = query(&["impact", "step_0", "--limit", "0"], &db);
+    let callees = query(&["search", &format!("reachable-from:step_{}", N - 1), "--limit", "0"], &db);
+    let callers = query(&["search", "reaches:step_0", "--limit", "0"], &db);
+    for i in 1..N - 1 {
+        assert!(has(&impact, i) && has(&callees, i) && has(&callers, i), "step_{i}\n{impact}\n{callees}\n{callers}");
+    }
+    assert!(query(&["tests", "step_0"], &db).contains("chain_test"));
+    let path = query(&["path", "chain_test", "step_0"], &db);
+    assert!((0..N).all(|i| path.contains(&format!("step_{i}"))), "{path}");
+}
+
 /// 囲む定義の無いコールバック (`describe` / `forEach`) の引数と局所変数も、同名の import を隠す。
 #[test]
 fn callback_bindings_hide_imports_outside_any_definition() {

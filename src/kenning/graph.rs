@@ -560,16 +560,46 @@ pub(crate) fn value_ref_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> V
         .collect()
 }
 
+/// これだけの sym に届いたら、辿る列の索引を先に組む。enchudb 0.38.2 以降の等値の引きは、索引を組まずに列をなめて答え、
+/// 列 12 回分なめてから組む (enchudb#1076)。1 問で終わる `callers` には速いが、辿る問いは 1 sym につき同じ列を
+/// 2 回ほど引くので、なめた分がまるごと上乗せになる (v0.8.2 比で `impact` が 1.1〜1.4 倍遅い)。
+pub(crate) const WARM_REACHED: usize = 3;
+
+/// `cols` の索引を今組む (列ごとに並列)。組んであれば何もしないのと同じ。
+pub(crate) fn warm_columns(db: &Database, cols: &[(&Table, &str)]) {
+    let build = |hid| db.engine().count_range_by_id(hid, 0, 0); // 範囲の問いは必ず索引を組む
+    let mut ids = cols.iter().filter_map(|(t, c)| t.himo_id(c));
+    let here = ids.next();
+    std::thread::scope(|sc| {
+        for hid in ids {
+            sc.spawn(move || build(hid));
+        }
+        here.map(build);
+    });
+}
+
+/// `from` の caller を辿る時に sym ごとに引く列。`value_sym` を引くのは TS だけ (言語をまたぐ辺は無い)。
+fn warm_caller_columns(db: &Database, call_t: &Table, sym_t: &Table, from: EntityId) {
+    let cols = [(call_t, "callee_sym"), (call_t, "callee"), (sym_t, "name"), (call_t, "value_sym")];
+    let ts = num(sym_t.entity(from).get("lang")) == LANG_TS;
+    warm_columns(db, if ts { &cols } else { &cols[..3] });
+}
+
 /// 逆方向 BFS: 起点 = 全定義。depth 別に caller を層状に集める (impact / tests 共用)。
 /// `follow_value` で値渡し参照の edge も辿る (既定 on — 影響範囲の問いは**見落としの方が危険**)。
 /// 返り値 ([depth1 の層, depth2 の層, …], 値参照 edge で初めて到達した sym 数)。起点は含まない。
-pub(crate) fn caller_bfs(call_t: &Table, sym_t: &Table, defs: &[EntityId], follow_value: bool) -> (Vec<Vec<EntityId>>, usize) {
+pub(crate) fn caller_bfs(db: &Database, call_t: &Table, sym_t: &Table, defs: &[EntityId], follow_value: bool) -> (Vec<Vec<EntityId>>, usize) {
     let mut depth: HashMap<EntityId, u32> = defs.iter().map(|&d| (d, 0)).collect();
     let mut frontier: Vec<EntityId> = defs.to_vec();
     let mut by_depth: Vec<Vec<EntityId>> = Vec::new();
     let mut n_via_value = 0usize;
     let mut d = 0u32;
+    let mut warm = false;
     while !frontier.is_empty() && d < 64 {
+        if !warm && depth.len() >= WARM_REACHED {
+            warm_caller_columns(db, call_t, sym_t, frontier[0]);
+            warm = true;
+        }
         let mut next = Vec::new();
         for &s in &frontier {
             let confirmed = direct_callers(call_t, s);
@@ -688,11 +718,16 @@ pub(crate) fn cand_callers(call_t: &Table, sym_t: &Table, s: EntityId) -> Vec<En
 /// 0-1 BFS (確定 / 値参照 edge = 0、候補 edge = 1。値参照も辿る = `--confirmed-only` でない時だけ呼ぶ) で候補の本数を最小にした到達。`reached` = 確定側で
 /// 届いた sym (起点含む)。返り値 = ((sym, 通った候補 edge の本数) — 本数が少ないほど確からしい,
 /// 候補が多すぎて辿らなかった (sym, 候補数))。
-pub(crate) fn cand_reach(call_t: &Table, sym_t: &Table, reached: &HashSet<EntityId>) -> CandReach {
+pub(crate) fn cand_reach(db: &Database, call_t: &Table, sym_t: &Table, reached: &HashSet<EntityId>) -> CandReach {
     let mut wide: Vec<(EntityId, usize)> = Vec::new();
     let mut hops: HashMap<EntityId, u32> = reached.iter().map(|&e| (e, 0)).collect();
     let mut dq: std::collections::VecDeque<EntityId> = reached.iter().copied().collect();
+    let mut warm = false;
     while let Some(s) = dq.pop_front() {
+        if !warm && hops.len() >= WARM_REACHED {
+            warm_caller_columns(db, call_t, sym_t, s);
+            warm = true;
+        }
         let h = hops[&s];
         let mut free = direct_callers(call_t, s);
         free.extend(value_ref_callers(call_t, sym_t, s));
@@ -735,10 +770,15 @@ pub(crate) fn print_wide(sym_t: &Table, wide: &[(EntityId, usize)]) {
 }
 
 /// `defs` から確定 edge で (推移的に) 届く sym (起点は含まない)。`search reachable-from:X` の集合。
-pub(crate) fn callee_closure(call_t: &Table, defs: &[EntityId]) -> HashSet<EntityId> {
+pub(crate) fn callee_closure(db: &Database, call_t: &Table, defs: &[EntityId]) -> HashSet<EntityId> {
     let mut seen: HashSet<EntityId> = HashSet::new();
     let mut stack: Vec<EntityId> = defs.to_vec();
+    let mut warm = false;
     while let Some(s) = stack.pop() {
+        if !warm && seen.len() >= WARM_REACHED {
+            warm_columns(db, &[(call_t, "caller")]);
+            warm = true;
+        }
         for c in direct_callees(call_t, s) {
             if seen.insert(c) {
                 stack.push(c);
@@ -809,7 +849,7 @@ pub(crate) fn run_impact(db_path: &str, name: &str, narrow: &Narrow, limit: usiz
         suggest_similar(&sym_t, &paths, name);
         return;
     }
-    let (by_depth, via_value) = caller_bfs(&call_t, &sym_t, &defs, follow_value);
+    let (by_depth, via_value) = caller_bfs(&db, &call_t, &sym_t, &defs, follow_value);
     for &def in &defs {
         println!("{}", fmt_sym(&sym_t, &paths, def));
     }
@@ -818,7 +858,7 @@ pub(crate) fn run_impact(db_path: &str, name: &str, narrow: &Narrow, limit: usiz
         println!("  depth {} ({} sym){}:", i + 1, layer.len(), if i == 0 { " = direct callers" } else { "" });
         print_sym_layer(&sym_t, &paths, layer, limit, "    ");
     }
-    let (cand, wide) = if follow_value { cand_only(&call_t, &sym_t, &defs, &by_depth) } else { Default::default() };
+    let (cand, wide) = if follow_value { cand_only(&db, &call_t, &sym_t, &defs, &by_depth) } else { Default::default() };
     let cand: Vec<EntityId> = cand.into_iter().map(|(e, _)| e).collect();
     if !cand.is_empty() {
         println!("  via candidates ({} sym = reached through up to {CAND_HOPS_MAX} candidate edges, including callbacks. Needs a look):", cand.len());
@@ -838,10 +878,10 @@ pub(crate) fn run_impact(db_path: &str, name: &str, narrow: &Narrow, limit: usiz
 }
 
 /// 確定側の BFS (`layers`) で届かず、候補 edge を通って初めて届く sym と、その本数。impact / tests 共用。
-pub(crate) fn cand_only(call_t: &Table, sym_t: &Table, defs: &[EntityId], layers: &[Vec<EntityId>]) -> CandReach {
+pub(crate) fn cand_only(db: &Database, call_t: &Table, sym_t: &Table, defs: &[EntityId], layers: &[Vec<EntityId>]) -> CandReach {
     let mut reached: HashSet<EntityId> = defs.iter().copied().collect();
     reached.extend(layers.iter().flatten().copied());
-    cand_reach(call_t, sym_t, &reached)
+    cand_reach(db, call_t, sym_t, &reached)
 }
 
 /// `tests <name> [container]` — この sym を (推移的に) 呼ぶテスト = impact ∩ is_test。
@@ -882,7 +922,7 @@ pub fn cmd_tests(args: &[String]) {
         }
         (defs, name.as_str())
     };
-    let selected = select_tests(&call_t, &sym_t, &paths, &defs, follow_value, since.is_some());
+    let selected = select_tests(&db, &call_t, &sym_t, &paths, &defs, follow_value, since.is_some());
     selected.print_rows(&sym_t, &paths, limit);
     let TestSelection { rows, direct_count, via_value, wide } = selected;
     if rows.is_empty() {
@@ -951,7 +991,7 @@ impl TestSelection {
     }
 }
 
-fn select_tests(call_t: &Table, sym_t: &Table, paths: &Paths, defs: &[EntityId], follow_value: bool, changed: bool) -> TestSelection {
+fn select_tests(db: &Database, call_t: &Table, sym_t: &Table, paths: &Paths, defs: &[EntityId], follow_value: bool, changed: bool) -> TestSelection {
     // BFS 全層から is_test=1 だけ拾う (depth = 起点からの呼び出し距離)。
     let is_test = |e| {
         let sym = sym_t.entity(e);
@@ -960,7 +1000,7 @@ fn select_tests(call_t: &Table, sym_t: &Table, paths: &Paths, defs: &[EntityId],
             .any(|attr| attr.split('(').next().unwrap_or("").rsplit("::").next() == Some("test")))
     };
     let mut tests: Vec<(u32, EntityId)> = Vec::new();
-    let (layers, via_value) = caller_bfs(call_t, sym_t, defs, follow_value);
+    let (layers, via_value) = caller_bfs(db, call_t, sym_t, defs, follow_value);
     // 差分では編集したテスト自身も距離 0。起点は BFS の結果には含まれない。
     let roots = if changed { defs } else { &[] };
     for (i, layer) in std::iter::once(roots).chain(layers.iter().map(Vec::as_slice)).enumerate() {
@@ -972,7 +1012,7 @@ fn select_tests(call_t: &Table, sym_t: &Table, paths: &Paths, defs: &[EntityId],
     }
     // 候補経由 = 確定では届かず、名前一致どまりの edge を通って届くテスト (trait 経由・受け手の型が
     // 分からない method 呼び)。確定だけを答えにすると agent がその穴を grep で埋めに行くので、同じ出力に並べる。
-    let (cand, wide) = if follow_value { cand_only(call_t, sym_t, defs, &layers) } else { Default::default() };
+    let (cand, wide) = if follow_value { cand_only(db, call_t, sym_t, defs, &layers) } else { Default::default() };
     let mut cand: Vec<(u32, EntityId)> =
         cand.into_iter().filter(|&(e, _)| is_test(e)).map(|(e, h)| (h, e)).collect();
     let by_pos = |&(d, e): &(u32, EntityId)| {
@@ -997,7 +1037,7 @@ pub fn cmd_uncovered(args: &[String]) {
     let sym_t = db.get_table("sym").unwrap();
     let call_t = db.get_table("call").unwrap();
     let paths = file_paths(&file_t);
-    let SearchHits { hits, applied, .. } = search_hits(&sym_t, &call_t, &paths, &o.pos, false);
+    let SearchHits { hits, applied, .. } = search_hits(&db, &sym_t, &call_t, &paths, &o.pos, false);
     let (confirmed, any) = test_reach(&call_t, &sym_t);
     let (mut strong, mut cand_only, mut trait_impls) = (Vec::new(), Vec::new(), 0usize);
     for e in hits {
@@ -1145,7 +1185,12 @@ pub(crate) fn run_path(db_path: &str, from: &str, to: &str) {
     let mut visited: HashSet<EntityId> = srcs.iter().copied().collect();
     let mut queue: std::collections::VecDeque<EntityId> = srcs.iter().copied().collect();
     let mut hit = srcs.iter().copied().find(|s| tgts.contains(s));
+    let mut warm = false;
     while hit.is_none() {
+        if !warm && visited.len() >= WARM_REACHED {
+            warm_columns(&db, &[(&call_t, "caller")]);
+            warm = true;
+        }
         let Some(s) = queue.pop_front() else { break };
         for callee in direct_callees(&call_t, s) {
             if !visited.contains(&callee) {
@@ -1273,7 +1318,7 @@ pub fn cmd_context(args: &[String]) {
     group("confirmed callees", &callees.into_keys().collect());
     print_values(&values, o.limit);
     print_external(&external, o.limit);
-    let tests = select_tests(&call_t, &sym_t, &paths, &defs, true, false);
+    let tests = select_tests(&db, &call_t, &sym_t, &paths, &defs, true, false);
     println!("# tests: {} [d] + {} [c] via candidates", tests.direct_count, tests.rows.len() - tests.direct_count);
     tests.print_rows(&sym_t, &paths, o.limit);
     print_wide(&sym_t, &tests.wide);

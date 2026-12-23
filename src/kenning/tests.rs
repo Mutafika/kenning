@@ -26,7 +26,6 @@ use super::*;
         let r = catch_quiet(|| assert_no_faults(&db, "index"));
         let msg = r.unwrap_err().downcast_ref::<String>().cloned().unwrap_or_default();
         assert!(msg.contains("vocabulary full"), "拒否の内訳が出ない: {msg}");
-        drop(t);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -83,7 +82,6 @@ use super::*;
         assert_eq!(res.len(), 1);
         assert_ne!(res[0], R_EXTERNAL, "定義側だけ変わった file への呼び出しを repo の外にした");
         assert!(matches!(res[0], R_UNIQUE | R_QUALIFIED), "syn の規準で確定するはず (res={})", RES_NAMES[res[0] as usize]);
-        drop(call_t);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }

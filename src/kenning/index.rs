@@ -660,7 +660,6 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
                 }
             }
         }
-        drop(extref_t);
         if !quiet() {
             eprintln!("ref: {} workspace refs + {} external crate refs (extref) turned into edges ({:?})", n_ref, n_ext, t3.elapsed());
         }
@@ -682,7 +681,6 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     if !quiet() {
         eprintln!("impl: {} impl Trait for Type edges", acc.impls.len());
     }
-    drop(impl_t);
 
     // 自己記述メタを焼く (root は絶対パスに正規化して、cwd に依らず update/staleness を効かせる)。
     let meta_t = db.get_table("meta").unwrap();
@@ -708,11 +706,6 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         }
     ins.commit().unwrap();
 
-    drop(file_t);
-    drop(sym_t);
-    drop(call_t);
-    drop(ref_t);
-    drop(meta_t);
     assert_no_faults(&db, "index"); // 拒否された write があれば capacity ×4 で焼き直し
     let t_fin = Instant::now();
     // finish_with_oplog (consumer thread + 256MB oplog の concurrent 化) は要らない — index は single-writer で、

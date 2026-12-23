@@ -61,8 +61,13 @@ repository = "https://github.com/Mutafika/kenning"
 # 実測 (同一機で交互 A/B、load avg 58 なので wall は不問): full index の peak RSS 不変 (tokio 133 /
 # enchudb corpus 135 / ripgrep 60MB)、callers / impact / search reachable:0 / text の出力は旧版と完全一致。
 # 0.26.12 (Android の flock) / 0.26.13 (test のみ) / 0.26.14 (sync 配布の brick 修正) は kenning と無関係。
-enchudb = { git = "https://github.com/Mutafika/enchudb", tag = "v0.30.0" }
-enchudb-oplog = { git = "https://github.com/Mutafika/enchudb", tag = "v0.30.0" }
+# 0.30.0 → 0.41.2 (2026-12-23): 効くのは 0.38.2 (enchudb#1076) = 開いた直後の等値の引きが索引を組まずに列をなめて
+# 答える。1 問 1 process の `callers` が 1.2〜2.3 倍速い (Linux、vscode 72 → 32ms)。辿る問い (impact / tests) は同じ列を
+# 何度も引いて逆に遅くなるので、届いた数が増えたら索引を先に組む (graph.rs の WARM_REACHED)。def / callers / impact /
+# tests / context の答えは 7 repo × 150 問で旧版と一致。update を重ねた db は file v15 になり kenning 0.8.2 以前では
+# 開けないことがある (版を下げたら `kenning index`)。
+enchudb = { git = "https://github.com/Mutafika/enchudb", tag = "v0.41.2" }
+enchudb-oplog = { git = "https://github.com/Mutafika/enchudb", tag = "v0.41.2" }
 # indexer = syn で Rust ソースをパースして symbol/call fact を抽出。
 syn = { version = "2", features = ["full", "visit"] }
 quote = "1"

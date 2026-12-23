@@ -856,7 +856,7 @@ pub(crate) struct SearchHits {
     pub(crate) zero_query: bool,
 }
 
-pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &Paths, facets: &[String], lexical: bool) -> SearchHits {
+pub(crate) fn search_hits(db: &Database, sym_t: &Table, call_t: &Table, paths: &Paths, facets: &[String], lexical: bool) -> SearchHits {
     let mut q = sym_t.all();
     let mut applied: Vec<String> = Vec::new();
     let mut calls_filters: Vec<String> = Vec::new(); // calls:X = 本体で X を呼ぶ sym に絞る (edge facet)
@@ -1014,9 +1014,9 @@ pub(crate) fn search_hits(sym_t: &Table, call_t: &Table, paths: &Paths, facets: 
             eprintln!("# ⚠ {} target \"{name}\" is not defined in the index → 0 results", if *forward { "reachable-from" } else { "reaches" });
         }
         let set: HashSet<EntityId> = if *forward {
-            callee_closure(call_t, &defs)
+            callee_closure(db, call_t, &defs)
         } else {
-            caller_bfs(call_t, sym_t, &defs, true).0.into_iter().flatten().collect()
+            caller_bfs(db, call_t, sym_t, &defs, true).0.into_iter().flatten().collect()
         };
         hits.retain(|e| set.contains(e));
     }
@@ -1030,7 +1030,7 @@ pub(crate) fn run_search_opt(db_path: &str, facets: &[String], limit: usize, wit
     let sym_t = db.get_table("sym").unwrap();
     let call_t = db.get_table("call").unwrap();
     let paths = file_paths(&file_t);
-    let SearchHits { hits, applied, zero_query } = search_hits(&sym_t, &call_t, &paths, facets, lexical);
+    let SearchHits { hits, applied, zero_query } = search_hits(&db, &sym_t, &call_t, &paths, facets, lexical);
     println!("# {} symbols  [{}]", hits.len(), applied.join(" "));
     if zero_query {
         println!("# uncalled = within this index only. pub items may be called from other crates, trait impl methods dynamically (test:0 excludes #[test])");

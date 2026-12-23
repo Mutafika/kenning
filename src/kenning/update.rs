@@ -278,8 +278,12 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
     // 対象を先に全部集める — 解き直した call は新しい eid で入るので、後の名前で二重に拾わない。
     let mut targets: Vec<EntityId> = Vec::new();
     let mut seen: HashSet<EntityId> = HashSet::new();
+    const BY_NAME: [&str; 3] = ["callee", "recv_ty", "recv_fn"];
+    if affected.len() >= WARM_REACHED {
+        warm_columns(&db, &BY_NAME.map(|c| (&call_t, c)));
+    }
     for name in &affected {
-        for col in ["callee", "recv_ty", "recv_fn"] {
+        for col in BY_NAME {
             for ce in call_t.where_eq(col, name.as_str()).find().unwrap_or_default() {
                 if num(call_t.entity(ce).get("lang")) == LANG_RUST && seen.insert(ce) {
                     targets.push(ce);
@@ -420,13 +424,8 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
             }
         }
         ins.commit().unwrap();
-        drop(meta_t);
     }
 
-    drop(file_t);
-    drop(sym_t);
-    drop(call_t);
-    drop(impl_t);
     assert_no_faults(&db, "update"); // 拒否された write があれば heal (full 再 index) へ
     drop(db); // standalone: drop で schema + data を永続化。
     if !quiet() {
