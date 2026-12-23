@@ -271,6 +271,24 @@ enchudb のホットな symbol（60 箇所）は 14.3×。最悪例は grep が�
 enchudb の `tmp` = grep 560 ヒットが、test file ごとに置かれた同名の helper 数十個に散らばる —
 kenning はうち 498 件を、実際に届く helper に確定する。
 
+**速さ vs `rg`、100 〜 31,394 files** ([bench/SPEED.md](bench/SPEED.md)、`bench/speed.py`): プロセス起動を含む
+コマンド全体の時間。repo ごとに無作為の 30 名 × 15 回、同じ Linux runner で交互に実行（2026-12-23）。`rg` は対象言語の
+file だけを読む。
+
+| repo | files | `kenning callers` | `rg` | `kenning impact` | `rg`（深さごとに 1 回） |
+|---|---|---|---|---|---|
+| ripgrep (Rust) | 100 | **4.0 ms** | 6.1 ms | **6.2–8.4 ms** | 18.3–56 ms |
+| tokio (Rust) | 722 | **6.3 ms** | 8.7 ms | **11.6–22 ms** | 33–121 ms |
+| rust-analyzer (Rust) | 1,312 | **10.7 ms** | 13.8 ms | **20–27 ms** | 88–289 ms |
+| bevy (Rust) | 1,270 | **10.9 ms** | 14.1 ms | **17.9–56 ms** | 22–133 ms |
+| rust-lang/rust (Rust) | 31,394 | **89 ms** | 128 ms | **142–169 ms** | 651–3496 ms |
+| excalidraw (TS) | 516 | **7.5 ms** | 10.8 ms | **13.4–16.5 ms** | 111–160 ms |
+| vscode (TS) | 5,173 | **32 ms** | 38 ms | **78–83 ms** | 73–257 ms |
+
+`callers` は中央値、`impact` は 5 名の範囲。`callers` の差は小さく（1.2〜1.5×）、vscode の遅い方 5% は `rg` より遅い
+（56 vs 43 ms）。`impact` は 35 問中 34 問で勝ち（`rg` には辿る名前を全部ただで渡している）。代償は索引で、構築に
+ripgrep 0.4 s 〜 rust-lang/rust 30 s、編集直後の最初の 1 問に 38 ms 〜 1.5 s かかる。
+
 **全文検索 vs `rg`**（同じ実行の `text` スイート）: corpus ごとに高頻度語 20 個、同じ語を両
 エンジンに投げる。ヒット数は **80 問中 65 問で完全一致**し、差は全て文書化済みの 2 規則に
 落ちる — kenning が生成 lock と 1 MiB 超を索引しない分（少なく出る 12 問）と、`rg` が最初の
@@ -318,7 +336,7 @@ call-site 検出の独立相互検証。差は: 1 問あたり中央値 58–290
   ripgrep 207 files で 12.6、tokio 770 files で 20.8 ms、median）。クエリごとの鮮度チェック
   （dir ゲート付き stat-walk）は 0.8–4.4 ms、`callers` 1 本の全体（プロセス起動込み）は 5–10 ms
   （ベンチ中央値 2026-10-05: kenning 5.3、ripgrep 6.2、tokio 7.8、enchudb 9.6 ms。同じ問いを `rg` で引くと
-  8.3–15.2 ms なので速さは互角 — 差は返ってくる中身）。
+  8.3–15.2 ms。以後の版はもっと速い → 上の速さの表）。
 - `bake`: rust-analyzer のバッチ 1 回、その後 **常駐ゼロ**。実測は ripgrep 7 s / 1.1 GB、
   tokio 28 s / 2.0 GB、enchudb 46 s / 2.3 GB。**repo 内確定率**（分母から std / 依存 crate への
   呼び出しを外した率。後述）の前→後: tokio 33.3% → 70.8%、ripgrep 62.0% → 92.7%

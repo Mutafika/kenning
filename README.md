@@ -288,6 +288,25 @@ The spread is the honest story: the advantage scales with how widely symbols are
 ripgrep — small and famously well-factored — is the floor (1.4×, median symbol called from
 3 sites); enchudb's hot symbols (56 grep-route calls) show 12.3×.
 
+**Speed vs `rg`, from 100 to 31,394 files** ([bench/SPEED.md](bench/SPEED.md), `bench/speed.py`): wall-clock time of the
+whole command, process start included. 30 random names per repo × 15 runs, the two tools alternating on one Linux runner
+(2026-12-23). `rg` searches only files of the language.
+
+| repo | files | `kenning callers` | `rg` | `kenning impact` | `rg`, one search per depth |
+|---|---|---|---|---|---|
+| ripgrep (Rust) | 100 | **4.0 ms** | 6.1 ms | **6.2–8.4 ms** | 18.3–56 ms |
+| tokio (Rust) | 722 | **6.3 ms** | 8.7 ms | **11.6–22 ms** | 33–121 ms |
+| rust-analyzer (Rust) | 1,312 | **10.7 ms** | 13.8 ms | **20–27 ms** | 88–289 ms |
+| bevy (Rust) | 1,270 | **10.9 ms** | 14.1 ms | **17.9–56 ms** | 22–133 ms |
+| rust-lang/rust (Rust) | 31,394 | **89 ms** | 128 ms | **142–169 ms** | 651–3496 ms |
+| excalidraw (TS) | 516 | **7.5 ms** | 10.8 ms | **13.4–16.5 ms** | 111–160 ms |
+| vscode (TS) | 5,173 | **32 ms** | 38 ms | **78–83 ms** | 73–257 ms |
+
+`callers` is the median. `impact` is the range over 5 names. The lead on `callers` is small (1.2–1.5×), and on vscode the
+slowest 5 % of questions take longer than `rg` (56 vs 43 ms). `impact` won 34 of 35 questions, although `rg` was given every name to
+follow for free. The index is the price: 0.4 s to build on ripgrep, 30 s on rust-lang/rust, and the first query after
+an edit takes 38 ms to 1.5 s.
+
 **Text search vs `rg`** (the `text` suite, same run): 20 high-frequency terms per corpus, the
 same word handed to both engines. Hit counts are **identical on 65 of 80** questions, and every
 difference falls under one of two documented rules — kenning does not index generated lock files
@@ -338,8 +357,8 @@ it cannot say *which* definition a call belongs to, and has no impact/path/facet
 - Incremental update after a one-file edit: **5–21 ms** (median: 4.8 on kenning's 31 files and
   enchudb's 297, 12.6 on ripgrep's 207, 20.8 on tokio's 770). The per-query freshness check (a
   dir-gated stat-walk) costs 0.8–4.4 ms; a whole `callers` query, process start included, is
-  4–10 ms (bench medians, v0.8.1 on Linux: kenning 3.9, ripgrep 4.7, tokio 6.4, enchudb 9.9 ms — `rg` answering
-  the same questions takes 5.0–8.2 ms, so the speed is a tie and the difference is what comes back).
+  4–10 ms (bench medians, v0.8.1 on Linux: kenning 3.9, ripgrep 4.7, tokio 6.4, enchudb 9.9 ms, `rg` 5.0–8.2 ms).
+  Later versions are faster: see the speed table above.
 - `bake`: one rust-analyzer batch run, then **zero** resident memory. Measured: ripgrep 7 s /
   1.1 GB, tokio 28 s / 2.0 GB, enchudb 46 s / 2.3 GB. **In-repo confirmation rate** (calls into
   std / dependency crates are excluded from the denominator — see below) before → after:

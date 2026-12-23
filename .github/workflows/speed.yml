@@ -3,6 +3,10 @@ name: speed
 # kenning と rg の速さを規模の違う repo で測る (bench/speed.py)。1 job で順に走らせる = 同じ機械で比べる。
 on:
   workflow_dispatch:
+    inputs:
+      base:
+        description: 同じ機械で前後を比べる相手 (kenning の tag)
+        default: v0.8.2
 
 permissions:
   contents: read
@@ -10,7 +14,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   KENNING_AUTO_BAKE: "0"
-  BASE_REV: 85e65351faff096afadbe87aee78440c8a6a2abc # 同じ機械で前後を比べる相手
+  BASE_TAG: ${{ inputs.base }}
 
 jobs:
   speed:
@@ -30,7 +34,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo install --path . --locked
       - name: baseline
-        run: cargo install --git https://github.com/Mutafika/kenning --rev "$BASE_REV" --locked --root "$RUNNER_TEMP/base"
+        run: cargo install --git https://github.com/Mutafika/kenning --tag "$BASE_TAG" --locked --root "$RUNNER_TEMP/base"
       - uses: taiki-e/install-action@v2
         with:
           tool: ripgrep

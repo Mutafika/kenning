@@ -32,8 +32,8 @@ def run(argv, env=ENV):
     return wall, (ru.ru_utime + ru.ru_stime) * 1e3, ru.ru_maxrss / (1048576 if MAC else 1024)
 
 
-def out(*argv):
-    return subprocess.run(argv, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+def out(*argv, env=ENV):
+    return subprocess.run(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
 
 
 def med(xs):
@@ -98,7 +98,7 @@ def measure(name, root, lang):
     envs = dict.fromkeys(cmds, ENV)
     if BASE:  # 版ごとに索引の形式が違うので db を分ける
         base_db = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), f"base-{name}.db")
-        run([BASE, "index", ".", "--db", base_db])
+        r["base"] = {"index_ms": med([run([BASE, "index", ".", "--db", base_db])[0] for _ in range(INDEX_REPS)])}
         cmds["base"], envs["base"] = (lambda n: [BASE, "callers", n]), dict(ENV, KENNING_DB=base_db)
     q = {k: [] for k in cmds}
     for rep in range(-WARMUP, REPS):
@@ -110,6 +110,12 @@ def measure(name, root, lang):
     r["callers"] = {k: {"med": med([x[0] for x in v]), "p95": p95([x[0] for x in v]), "cpu": med([x[1] for x in v]), "rss": max(x[2] for x in v)} for k, v in q.items()}
 
     cmds.pop("base", None)
+    base_env = envs.get("base")
+
+    if BASE:  # 速くなっても答えが変わっていたら意味が無い
+        asks = [(c, n, "--limit", "0") for n in names for c in ("def", "callers", "impact", "tests", "context")]
+        r["base"]["asked"] = len(asks)
+        r["base"]["differ"] = [" ".join(a[:2]) for a in asks if out(K, *a) != out(BASE, *a, env=base_env)]
 
     # 2. 内訳: 起動だけ / 変更確認なし / 普段
     nostale = dict(ENV, KENNING_NO_STALE="1")
@@ -133,17 +139,22 @@ def measure(name, root, lang):
     # 4. 1 file 編集した直後の 1 問
     editable = sorted(f for f in files if os.path.isfile(f) and f.endswith(EXT[lang]))
     target = os.path.join(root, editable[len(editable) // 2])
-    original, edits = open(target, "rb").read(), []
+    original, edits, base_edits = open(target, "rb").read(), [], []
     try:
         for i in range(EDIT_REPS):
             with open(target, "wb") as f:
                 f.write(original + f"\n// speed.py {i}\n".encode())
             edits.append(run([K, "callers", names[i]])[0])
+            if BASE:
+                base_edits.append(run([BASE, "callers", names[i]], base_env)[0])
     finally:
         with open(target, "wb") as f:
             f.write(original)
     out(K, "callers", names[0])
     r["edit_ms"] = med(edits)
+    if BASE:
+        run([BASE, "callers", names[0]], base_env)
+        r["base"]["edit_ms"] = med(base_edits)
 
     # 5. 「何が壊れる?」: 影響の広い順に 5 問 (広すぎる物は rg 側が終わらないので除く)
     qs = sorted(((sum(map(len, lv)), n, lv) for n in names if (lv := impact_levels(n))), reverse=True)
@@ -155,10 +166,15 @@ def measure(name, root, lang):
             seen.update(fresh)
             if fresh:
                 rounds.append(fresh)
-        k = med([run([K, "impact", n])[0] for _ in range(IMPACT_REPS)])
+        ks, bs = [], []
+        for _ in range(REPS if BASE else IMPACT_REPS):
+            ks.append(run([K, "impact", n])[0])
+            if BASE:
+                bs.append(run([BASE, "impact", n], base_env)[0])
+        k = med(ks)
         one = med([sum(run(rg_calls([m], lang))[0] for lv in rounds for m in lv) for _ in range(IMPACT_REPS)])
         batched = med([sum(run(rg_calls(lv, lang))[0] for lv in rounds) for _ in range(IMPACT_REPS)])
-        r["impact"].append({"name": n, "syms": size, "kenning": k, "rg": one, "rg_calls": len(seen), "batched": batched, "rounds": len(rounds)})
+        r["impact"].append({"name": n, "syms": size, "kenning": k, "rg": one, "rg_calls": len(seen), "batched": batched, "rounds": len(rounds), "base": med(bs) if bs else None})
     return r
 
 
@@ -174,10 +190,14 @@ def report(rs):
         k, g = r["callers"]["kenning"], r["callers"]["rg"]
         p(f"| {r['name']} ({r['lang']}) | {r['files']:,} | {r['mb']:.0f} MB | {f(k['med'])} ms | {f(k['p95'])} ms | {f(g['med'])} ms | {f(g['p95'])} ms | **{g['med'] / k['med']:.1f}×** | {f(k['cpu'])} ms | {f(g['cpu'])} ms |")
     if BASE:
-        p(f"\n### Against {out(BASE, '--version').strip()} (same machine, same run)\n\n| repo | before | now | before / now |\n|---|---|---|---|")
+        pair = lambda b, k: f"{f(b)} → {f(k)} ms (**{b / k:.2f}×**)"
+        p(f"\n### Against {out(BASE, '--version').strip()} (same machine, same run)\n\nBefore → now. Above 1× = faster now. `impact` is the sum of the questions below.\n")
+        p("| repo | callers | impact | first query after an edit | full build |\n|---|---|---|---|---|")
         for r in rs:
-            b, k = r["callers"]["base"], r["callers"]["kenning"]
-            p(f"| {r['name']} | {f(b['med'])} ms | {f(k['med'])} ms | **{b['med'] / k['med']:.1f}×** |")
+            b, i = r["base"], r["impact"]
+            p(f"| {r['name']} | {pair(r['callers']['base']['med'], r['callers']['kenning']['med'])} | {pair(sum(x['base'] for x in i), sum(x['kenning'] for x in i)) if i else '-'} | {pair(b['edit_ms'], r['edit_ms'])} | {pair(b['index_ms'], r['index_ms'])} |")
+        p("\nSame answers (`def`, `callers`, `impact`, `tests`, `context`): " + ", ".join(
+            f"{r['name']} {r['base']['asked'] - len(r['base']['differ'])}/{r['base']['asked']}" + (f" (differ: {', '.join(r['base']['differ'][:5])})" if r["base"]["differ"] else "") for r in rs))
     p(f"\n## What breaks if X changes?\n\nUp to {IMPACT_QUESTIONS} of the same names, widest impact first (at most {IMPACT_MAX_SYMS} symbols). ripgrep gets the names to follow for free, and reading or thinking")
     p("time is not counted. *one by one* = one search per name. *batched* = one search per depth, with all names in one pattern.\n")
     p("| repo | name | affected | kenning, 1 command | rg one by one | rg batched |\n|---|---|---|---|---|---|")
