@@ -3325,6 +3325,160 @@ fn long_call_chains_are_followed_to_the_end() {
     assert!((0..N).all(|i| path.contains(&format!("step_{i}"))), "{path}");
 }
 
+/// `def` を呼んでいると確定した行 (file:line)。
+fn confirmed_at(db: &Path, args: &[&str]) -> Vec<String> {
+    let out = query(&[&["callers"], args].concat(), db);
+    let mut confirmed = false;
+    let mut rows = Vec::new();
+    for l in out.lines() {
+        if l.contains("confirmed callers") {
+            confirmed = true;
+        } else if l.contains("unresolved candidates") || l.contains("resolved to another") {
+            confirmed = false;
+        } else if let Some(at) = l.strip_prefix("    /").filter(|_| confirmed) {
+            rows.push(at.split('\t').next().unwrap().rsplit('/').next().unwrap().to_string());
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// `this` が囲む class を指さない所 (普通の関数・object の method・クラス式) と、持ち主を名前で決められない所
+/// (同じ file に同名の class) では、同名の method に確定しない。
+#[test]
+fn ts_this_is_confirmed_only_when_it_is_the_class() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[
+        ("m.ts", r#"class A {
+  save() {}
+  field = () => { this.save() }
+  run(b: B) {
+    function inner(this: B) { this.save() }
+    inner.call(b)
+    const o = { go() { this.save() } }
+    const C = class { go() { this.save() } }
+    ;[1].forEach(() => this.save())
+    const own = function (this: A) { this.save() }
+  }
+}
+class B { save() {} }
+"#),
+        ("generic.ts", "class G<T> {\n  stop2() {}\n  go() { return function (this: G<T>) { this.stop2() } }\n}\n"),
+        ("twice.ts", "function f() {\n  class T { stop() {} }\n}\nfunction g() {\n  class T extends Base { go() { this.stop() } }\n}\n"),
+    ]);
+    index(&dir, &db);
+    assert_eq!(confirmed_at(&db, &["save", "A"]), ["m.ts:10", "m.ts:3", "m.ts:9"]);
+    assert!(confirmed_at(&db, &["save", "B"]).is_empty());
+    assert!(confirmed_at(&db, &["stop"]).is_empty());
+    assert_eq!(confirmed_at(&db, &["stop2"]), ["generic.ts:3"]);
+}
+
+/// `export default function save` が公開するのは default だけ。同じ名前の named import は `export *` の先に届く。
+#[test]
+fn ts_default_declarations_are_not_named_exports() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[
+        ("lib.ts", "export default function save() {}\nexport * from './other'\n"),
+        ("other.ts", "export function save() {}\n"),
+        ("named.ts", "import { save } from './lib'\nexport function go() { save() }\n"),
+        ("def.ts", "import save from './lib'\nexport function go2() { save() }\n"),
+        ("both.ts", "export default function both() {}\nexport { both }\n"),
+        ("use.ts", "import { both } from './both'\nexport function go3() { both() }\n"),
+    ]);
+    index(&dir, &db);
+    assert_eq!(confirmed_at(&db, &["save", "path:other.ts"]), ["named.ts:2"]);
+    assert_eq!(confirmed_at(&db, &["save", "path:lib.ts"]), ["def.ts:2"]);
+    assert_eq!(confirmed_at(&db, &["both"]), ["use.ts:2"]);
+}
+
+/// 別の名前で import された物を未使用候補に出さない (消す判断に使われる)。
+#[test]
+fn ts_definitions_imported_under_another_name_are_not_unused() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[
+        ("a.ts", "export default function original() {}\n"),
+        ("use_a.ts", "import renamed from './a'\nqueueMicrotask(renamed)\n"),
+        ("b.ts", "export default function compared() {}\n"),
+        ("use_b.ts", "import other from './b'\nexport const same = (f: unknown) => f === other\n"),
+        ("c.ts", "export default function Lazy() {}\n"),
+        ("use_c.ts", "export const page = () => import('./c')\n"),
+        ("d.ts", "export default function viaNamespace() {}\n"),
+        ("use_d.ts", "import * as ns from './d'\nns.default()\n"),
+        ("e.ts", "export default function viaBarrel() {}\n"),
+        ("index.ts", "export { default as Public } from './e'\n"),
+        ("f.ts", "export default function neverImported() {}\nexport function plain() {}\n"),
+    ]);
+    index(&dir, &db);
+    assert!(query(&["search", "name:original", "namecalls:1"], &db).contains("fn original"));
+    let unused = query(&["search", "lang:ts", "kind:fn", "callers:0", "namecalls:0"], &db);
+    for used in ["original", "compared", "Lazy", "viaNamespace", "viaBarrel"] {
+        assert!(!unused.contains(&format!("fn {used} ")), "{used} は使われている\n{unused}");
+    }
+    assert!(unused.contains("fn neverImported ") && unused.contains("fn plain "), "{unused}");
+}
+
+/// `var` は関数全体、`const` / `function` は囲む `{}` の中だけ。関数式の名前は自分の中だけ。
+#[test]
+fn ts_block_and_function_scopes_are_respected() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[
+        ("lib.ts", "export function send() {}\n"),
+        ("hoisted.ts", "import { send } from './lib'\nfunction run() { if (true) { var send = () => {} } send() }\n"),
+        ("for_var.ts", "import { send } from './lib'\nfunction run() { for (var send of []) {} send() }\n"),
+        ("block.ts", "import { send } from './lib'\nfunction run() {\n  if (true) { const send = () => {}; send() }\n  for (let send = 0; send < 1; send++) {}\n  send()\n}\n"),
+        ("named.ts", "import { send } from './lib'\nexport const f = function send() {\n  send()\n}\nsend()\n"),
+        ("top.ts", "if (true) {\n  const inner = () => {}\n  inner()\n  var leaked = () => {}\n}\ninner()\nleaked()\n"),
+        ("ns.ts", "namespace N {\n  export function hidden() {}\n  hidden()\n}\nhidden()\n"),
+    ]);
+    index(&dir, &db);
+    assert_eq!(confirmed_at(&db, &["send", "path:lib.ts"]), ["block.ts:5", "named.ts:5"]);
+    assert_eq!(confirmed_at(&db, &["inner"]), ["top.ts:3"]);
+    assert_eq!(confirmed_at(&db, &["leaked"]), ["top.ts:7"]);
+    assert_eq!(confirmed_at(&db, &["hidden"]), ["ns.ts:3"]);
+}
+
+/// 条件で束縛した名前は、`,` の後ろの条件からもう見える。右辺と else の中では見えない。
+#[test]
+fn swift_condition_bindings_are_visible_in_later_conditions() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[("m.swift", "func ready() -> Bool { true }
+func a(c: (() -> Bool)?) {
+    guard let ready = c, ready() else { return }
+}
+func b(c: (() -> Bool)?) {
+    if let ready = c, ready() { ready() }
+}
+func d(c: (() -> Bool)?) {
+    while let ready = c, ready() { }
+}
+func e(c: [() -> Bool]) {
+    for ready in c where ready() { }
+}
+func f(c: E) {
+    switch c { case .some(let ready) where ready(): break
+    default: break }
+}
+func g(c: (() -> Bool)?) {
+    if case .some(let ready) = c, ready() { }
+}
+func h() {
+    if let ready = Optional(ready()), true { } else { ready() }
+    guard let ready = Optional(ready()) else {
+        _ = ready()
+        return
+    }
+    ready()
+}
+")]);
+    index(&dir, &db);
+    assert_eq!(confirmed_at(&db, &["ready"]), ["m.swift:22", "m.swift:22", "m.swift:23", "m.swift:24"]);
+}
+
 /// 囲む定義の無いコールバック (`describe` / `forEach`) の引数と局所変数も、同名の import を隠す。
 #[test]
 fn callback_bindings_hide_imports_outside_any_definition() {

@@ -21,7 +21,7 @@ const DEFAULT_EXPORT: &str = "default";
 const STAR_EXPORT: &str = "*";
 
 /// 宣言に付いた `export` 以外の公開。`export { a as b } from './m'` は exported=b / local=a / module=./m。
-/// module が空なら同じ file の定義。
+/// module が空なら同じ file の定義。exported が空なら公開ではなく、別の名前での利用 (`import x from './m'` の default)。
 pub(crate) struct Export {
     pub(crate) exported: String,
     pub(crate) local: String,
@@ -80,7 +80,7 @@ fn default_value<'a>(value: Node<'a>, src: &str) -> Option<Node<'a>> {
 /// 分割代入を含む束縛パターンが導入する名前。`{ a, b: c, d = 1, ...r }` は a c d r。
 fn pattern_names<'s>(node: Node<'_>, src: &'s str, out: &mut Vec<&'s str>) {
     match node.kind() {
-        "identifier" | "simple_identifier" | "shorthand_property_identifier_pattern" => out.push(text(node, src).trim_matches('`')),
+        "identifier" | "simple_identifier" | "type_identifier" | "shorthand_property_identifier_pattern" => out.push(text(node, src).trim_matches('`')),
         "pair_pattern" => out.extend(field(node, "value").into_iter().flat_map(|n| names_of(n, src))),
         "object_assignment_pattern" | "assignment_pattern" => out.extend(field(node, "left").into_iter().flat_map(|n| names_of(n, src))),
         "object_pattern" | "array_pattern" | "rest_pattern" | "pattern" => {
@@ -107,7 +107,7 @@ fn block_span(node: Node<'_>) -> Option<Span> {
         match block.kind() {
             "statement_block" | "statements" | "arrow_function" | "function_expression" | "function_declaration"
             | "generator_function" | "generator_function_declaration" | "method_definition" | "init_declaration"
-            | "lambda_literal" => return Some(block.byte_range()),
+            | "lambda_literal" | "for_statement" | "switch_body" | "class" => return Some(block.byte_range()),
             "function_type" | "constructor_type" | "call_signature" | "construct_signature" | "method_signature"
             | "abstract_method_signature" | "function_signature" => return None,
             _ => {}
@@ -119,26 +119,55 @@ fn block_span(node: Node<'_>) -> Option<Span> {
     }
 }
 
-/// Swift の `if let x` / `guard let x` / `for x in` / `case .some(let x)` の x が見える範囲。
-/// `if let save = save()` の右辺は外側の save なので、範囲は本文から始める。
-fn swift_binding_span(ident: Node<'_>) -> Option<Span> {
-    let mut owner = ident.parent()?;
-    loop {
-        match owner.kind() {
-            "guard_statement" => {
-                let block = owner.parent()?;
-                return Some(owner.end_byte()..block.end_byte());
-            }
-            "if_statement" | "while_statement" | "for_statement" | "switch_entry" | "catch_block" => {
-                // 本体が空だと statements が無い。else 側の物と取り違えない。
-                let mut parts = children(owner).into_iter().take_while(|n| n.kind() != "else");
-                let body = parts.find(|n| n.kind() == "statements" && n.start_byte() >= ident.end_byte())?;
-                return Some(body.byte_range());
-            }
-            "property_declaration" | "statements" | "function_body" => return None, // let は宣言側で扱う
-            _ => owner = owner.parent()?,
+/// `var x` は囲む `{}` ではなく関数全体 (無ければ file 全体) で見える。
+fn is_var(declarator: Node<'_>) -> bool {
+    declarator.parent().is_some_and(|p| p.kind() == "variable_declaration")
+}
+
+fn function_span(node: Node<'_>) -> Span {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        cur = p;
+        if matches!(
+            cur.kind(),
+            "arrow_function" | "function_expression" | "function_declaration" | "generator_function"
+                | "generator_function_declaration" | "method_definition" | "class_static_block" | "internal_module" | "module"
+        ) {
+            break;
         }
     }
+    cur.byte_range()
+}
+
+/// 変数・関数・class の宣言の名前が見える範囲。
+fn declared_span(node: Node<'_>) -> Option<Span> {
+    if is_var(node) { Some(function_span(node)) } else { block_span(node) }
+}
+
+/// Swift の `if let x` / `guard let x` / `for x in` / `case .some(let x)` の x が見える範囲。
+/// `if let save = save(), save()` の右辺は外側の save、`,` の後の条件からは束縛した save。
+fn swift_binding_spans(ident: Node<'_>) -> Vec<Span> {
+    let mut part = ident; // owner の直下で ident を含む物
+    let owner = loop {
+        let Some(p) = part.parent() else { return Vec::new() };
+        match p.kind() {
+            "guard_statement" | "if_statement" | "while_statement" | "for_statement" | "switch_entry" | "catch_block" => break p,
+            "property_declaration" | "statements" | "function_body" => return Vec::new(), // let は宣言側で扱う
+            _ => part = p,
+        }
+    };
+    let after = |from: Node<'_>, kinds: &[&str]| {
+        let mut next = from.next_sibling();
+        while let Some(n) = next.filter(|n| !kinds.contains(&n.kind())) {
+            next = n.next_sibling();
+        }
+        next.map(|n| n.start_byte())
+    };
+    let otherwise = after(part, &["else"]).unwrap_or(owner.end_byte());
+    let start = after(part, &[",", "{", ":", "where_clause", "where_keyword", "else"]).unwrap_or(otherwise);
+    // guard の束縛は else の中では見えず、guard の後ろで見える
+    let after_guard = owner.parent().filter(|_| owner.kind() == "guard_statement").map(|block| owner.end_byte()..block.end_byte());
+    std::iter::once(start..otherwise).chain(after_guard).collect()
 }
 
 /// node が関数の中に導入する名前と、それぞれが見える範囲。
@@ -147,18 +176,24 @@ fn bindings<'s>(node: Node<'_>, src: &'s str, lang: u32) -> Vec<(&'s str, Span)>
         let mut cursor = node.walk();
         return node
             .children_by_field_name("bound_identifier", &mut cursor)
-            .filter_map(|n| Some((text(n, src).trim_matches('`'), swift_binding_span(n)?)))
+            .flat_map(|n| swift_binding_spans(n).into_iter().map(move |r| (text(n, src).trim_matches('`'), r)))
             .collect();
     }
     let (pattern, span) = match node.kind() {
         "required_parameter" | "optional_parameter" => (field(node, "pattern"), block_span(node)),
-        "parameter" | "variable_declarator" | "lambda_parameter" => (field(node, "name"), block_span(node)),
+        "parameter" | "variable_declarator" | "lambda_parameter" => (field(node, "name"), declared_span(node)),
+        // `const f = function send() { send() }` の中の send は自分自身
+        "function_expression" | "generator_function" | "class" => (field(node, "name"), Some(node.byte_range())),
         "property_declaration" => {
             let from = if lang == LANG_SWIFT { node.end_byte() } else { 0 };
             (field(node, "name"), block_span(node).map(|r| r.start.max(from)..r.end))
         }
         "arrow_function" => (field(node, "parameter"), Some(node.byte_range())),
-        "for_in_statement" if field(node, "kind").is_some() => (field(node, "left"), field(node, "body").map(|n| n.byte_range())),
+        "for_in_statement" => match field(node, "kind") {
+            Some(k) if text(k, src) == "var" => (field(node, "left"), Some(function_span(node))),
+            Some(_) => (field(node, "left"), field(node, "body").map(|n| n.byte_range())),
+            None => return Vec::new(),
+        },
         "catch_clause" => (field(node, "parameter"), Some(node.byte_range())),
         _ => return Vec::new(),
     };
@@ -190,6 +225,56 @@ fn ts_imports(root: Node<'_>, src: &str) -> HashMap<String, (String, String)> {
         }
     }
     imports
+}
+
+/// 名前を出さずに相手の default を使う形の相手: `import * as ns from` / `import('./m')` / `require('./m')`。
+fn whole_module<'s>(node: Node<'_>, src: &'s str) -> Option<&'s str> {
+    let module = match node.kind() {
+        "namespace_import" => field(node.parent()?.parent()?, "source")?,
+        "call_expression" if matches!(text(field(node, "function")?, src), "import" | "require") => {
+            field(node, "arguments")?.named_child(0).filter(|n| n.kind() == "string")?
+        }
+        _ => return None,
+    };
+    Some(text(module, src).trim_matches(['"', '\'']))
+}
+
+/// `function (this: Foo<T>, …)` の Foo。
+fn this_type<'s>(function: Node<'_>, src: &'s str) -> Option<&'s str> {
+    let param = field(function, "parameters")?.named_child(0)?;
+    field(param, "pattern").filter(|p| p.kind() == "this")?;
+    let mut ty = field(param, "type")?.named_child(0)?;
+    if ty.kind() == "generic_type" {
+        ty = field(ty, "name")?;
+    }
+    Some(text(ty, src))
+}
+
+/// `this` が、囲む class 宣言の実体 (か class 自身) を指すか。普通の関数は `this` を呼ばれ方で決めるので、型に
+/// その class が書いてある時だけ。object の method とクラス式の中の `this` は外側の class ではない。
+fn this_is_class(node: Node<'_>, src: &str) -> bool {
+    let mut cur = node;
+    while let Some(p) = cur.parent() {
+        cur = p;
+        match cur.kind() {
+            "function_expression" | "function_declaration" | "generator_function" | "generator_function_declaration" => {
+                let Some(ty) = this_type(cur, src) else { return false };
+                while !matches!(cur.kind(), "class_declaration" | "abstract_class_declaration") {
+                    let Some(p) = cur.parent() else { return false };
+                    cur = p;
+                }
+                return field(cur, "name").is_some_and(|n| text(n, src) == ty);
+            }
+            "method_definition" | "public_field_definition" | "class_static_block" => {
+                return cur
+                    .parent()
+                    .and_then(|body| body.parent())
+                    .is_some_and(|c| matches!(c.kind(), "class_declaration" | "abstract_class_declaration"));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // 式として値を渡す位置だけを拾う。引数ラベル、宣言名、型、通常の文字列や
@@ -301,7 +386,11 @@ fn call(node: Node<'_>, src: &str, lang: u32) -> Option<RawCall> {
         line: name.start_position().row as u32 + 1,
         col: name.start_byte() as u32, // TS / Swift ではローカル束縛の範囲との照合用
         is_method: receiver.is_some(),
-        self_recv: receiver.is_some_and(|r| matches!(text(r, src), "this" | "self" | "Self")),
+        self_recv: receiver.is_some_and(|r| match text(r, src) {
+            "this" => lang == LANG_TS && this_is_class(r, src),
+            "self" | "Self" => lang == LANG_SWIFT,
+            _ => false,
+        }),
         as_value,
         ..Default::default()
     })
@@ -368,13 +457,21 @@ fn inherits_test_case(node: Node<'_>, src: &str) -> bool {
     false
 }
 
-/// 囲む定義の無いコールバック (`describe(…, () => { … })`) の中なら、その行。中の定義は外から見えない。
-fn callback_line(node: Node<'_>) -> Option<usize> {
+/// 囲む定義の無いコールバック (`describe(…, () => { … })`) や `if (x) { … }`・namespace の中なら、その場所。
+/// 中の定義は外から裸の名前では見えない (`var` は `{}` を抜けて見える)。
+fn local_scope(node: Node<'_>) -> Option<String> {
     let mut cur = node.parent()?;
-    while !matches!(cur.kind(), "arrow_function" | "function_expression") {
-        cur = cur.parent()?;
+    loop {
+        let what = match cur.kind() {
+            "arrow_function" | "function_expression" => "callback",
+            "statement_block" | "switch_body" | "for_statement" if !is_var(node) => "block",
+            _ => {
+                cur = cur.parent()?;
+                continue;
+            }
+        };
+        return Some(format!("{what}:{}", cur.start_position().row + 1));
     }
-    Some(cur.start_position().row + 1)
 }
 
 fn declaration(node: Node<'_>, src: &str, lang: u32, scope: Scope, syms: &[RawSym]) -> Option<RawSym> {
@@ -476,7 +573,7 @@ fn declaration(node: Node<'_>, src: &str, lang: u32, scope: Scope, syms: &[RawSy
     let module = match scope.owner {
         Some(i) => syms[i].name.clone(),
         None if in_object => "object".into(),
-        None if container.is_empty() => callback_line(node).map(|l| format!("callback:{l}")).unwrap_or_default(),
+        None if lang == LANG_TS && container.is_empty() => local_scope(node).unwrap_or_default(),
         None => String::new(),
     };
     Some(RawSym {
@@ -521,7 +618,8 @@ pub(super) fn extract(path: &Path, src: &str, lang: u32) -> Option<FileFacts> {
         // `forEach(x => …)` の中は囲む定義が無くても局所。そこで定義として拾った物は隠さない。
         let local = outer.owner.is_some()
             || sym.is_none()
-                && (matches!(node.kind(), "for_in_statement" | "catch_clause") || block_span(node).is_some_and(|r| r != root.byte_range()));
+                && (matches!(node.kind(), "for_in_statement" | "catch_clause" | "if_statement" | "guard_statement" | "while_statement" | "pattern")
+                    || block_span(node).is_some_and(|r| r != root.byte_range()));
         if local {
             for (name, span) in bindings(node, src, lang) {
                 locals.entry(name).or_default().push((span, None));
@@ -531,7 +629,7 @@ pub(super) fn extract(path: &Path, src: &str, lang: u32) -> Option<FileFacts> {
             let i = out.syms.len();
             if !sym.module.is_empty()
                 && node.kind() != "method_definition"
-                && let (Some(name), Some(span)) = (field(node, "name"), node.parent().and_then(block_span))
+                && let (Some(name), Some(span)) = (field(node, "name"), if is_var(node) { declared_span(node) } else { node.parent().and_then(block_span) })
             {
                 locals.entry(text(name, src).trim_matches('`')).or_default().push((span, Some(sym.module.clone())));
             }
@@ -541,6 +639,9 @@ pub(super) fn extract(path: &Path, src: &str, lang: u32) -> Option<FileFacts> {
                 scope.owner = Some(i);
             }
             out.syms.push(sym);
+        }
+        if lang == LANG_TS && let Some(module) = whole_module(node, src) {
+            out.exports.push(Export { exported: String::new(), local: DEFAULT_EXPORT.into(), module: module.into() });
         }
         if !is_runner && let Some(rc) = call(node, src, lang) {
             if let Some(i) = scope.owner {
@@ -578,7 +679,10 @@ pub(super) fn extract(path: &Path, src: &str, lang: u32) -> Option<FileFacts> {
         });
     }
     if lang == LANG_TS {
-        out.exports = ts_exports(root, src, &imports);
+        out.exports.extend(ts_exports(root, src, &imports));
+        // 別の名前で import した物。元の名前は手元の file に出てこないので、未使用の判定に要る。
+        let renamed = imports.iter().filter(|(local, (original, _))| *local != original);
+        out.exports.extend(renamed.map(|(_, (original, module))| Export { exported: String::new(), local: original.clone(), module: module.clone() }));
     }
     Some(out)
 }
@@ -728,13 +832,16 @@ struct Definition {
     container: String,
     /// 関数の中 / オブジェクトの中の定義ならその所有者。空 = file 直下か class の member。
     nested_in: String,
+    /// 宣言の名前のまま公開しているか。`export default function save` は default だけを公開する。
     exported: bool,
+    /// class / struct / actor。同じ file に同名が 2 つあると、`this` / `self` の持ち主を名前では決められない。
+    is_type: bool,
     /// `create(…)` / `memo(…)` で作った値。呼び出し先にはなるが、値として渡されても callback とは限らない。
     is_const: bool,
 }
 
 #[derive(Default)]
-pub(super) struct Definitions {
+pub(crate) struct Definitions {
     paths: HashMap<EntityId, PathBuf>,
     /// TS の file を、path そのものと拡張子を除いた path の両方から引く。
     ts_files: HashMap<PathBuf, Vec<EntityId>>,
@@ -761,7 +868,7 @@ pub(crate) fn insert_exports(export_t: &Table, exports: &[(EntityId, Export)]) {
 /// 変更/削除された file の export を消し、公開していた名前を再解決の対象に加える。
 pub(crate) fn purge_exports(export_t: &Table, file: EntityId, affected: &mut HashSet<String>) {
     for e in export_t.all().where_ref("file", file).find().unwrap() {
-        affected.insert(txt(export_t.entity(e).get("exported")));
+        affected.extend(Some(txt(export_t.entity(e).get("exported"))).filter(|name| !name.is_empty()));
         export_t.entity(e).delete().unwrap();
     }
 }
@@ -774,7 +881,7 @@ pub(crate) fn spread_through_exports(export_t: &Table, names: &mut HashSet<Strin
         .unwrap()
         .into_iter()
         .map(|e| (txt(export_t.entity(e).get("local")), txt(export_t.entity(e).get("exported"))))
-        .filter(|(local, exported)| local != exported)
+        .filter(|(local, exported)| local != exported && !exported.is_empty())
         .collect();
     let mut grown = true;
     while grown {
@@ -788,7 +895,7 @@ pub(crate) fn spread_through_exports(export_t: &Table, names: &mut HashSet<Strin
 }
 
 impl Definitions {
-    pub(super) fn load(files: &Table, syms: &Table, exports: &Table) -> Self {
+    pub(crate) fn load(files: &Table, syms: &Table, exports: &Table) -> Self {
         let mut out = Self::default();
         for lang in [LANG_TS, LANG_SWIFT] {
             for f in files.where_eq("lang", lang).find().unwrap() {
@@ -814,7 +921,8 @@ impl Definitions {
                     file: ref_of(s.get("file")),
                     container: txt(s.get("container")),
                     nested_in: txt(s.get("module")),
-                    exported: num(s.get("vis")) == V_PUB,
+                    exported: num(s.get("vis")) == V_PUB && !txt(s.get("sig")).starts_with("export default "),
+                    is_type: matches!(kind, K_CLASS | K_STRUCT | K_ACTOR),
                     is_const,
                 };
                 out.by_name.entry((lang, txt(s.get("name")))).or_default().push(d);
@@ -863,10 +971,12 @@ impl Definitions {
             }
             found
         } else {
+            let owners = self.by_name.get(&(cs.lang, cs.caller_container.clone())).map_or(&[][..], Vec::as_slice);
+            let one_owner = owners.iter().filter(|d| d.is_type && d.file == cs.file).count() <= 1;
             let visible = |d: &&Definition| {
                 d.file == cs.file
                     && if cs.self_recv {
-                        !cs.caller_container.is_empty() && d.container == cs.caller_container && d.nested_in.is_empty()
+                        one_owner && !cs.caller_container.is_empty() && d.container == cs.caller_container && d.nested_in.is_empty()
                     } else if !nested_in.is_empty() {
                         d.nested_in == nested_in
                     } else {
@@ -887,6 +997,19 @@ impl Definitions {
             None => R_AMBIG,
         };
         (target, res)
+    }
+
+    /// どこかの file が import / re-export している定義。別の名前 (default import・`as`) でも拾う。
+    pub(crate) fn imported(&self) -> HashSet<EntityId> {
+        let mut out = HashSet::new();
+        for (&file, exports) in &self.exports {
+            for e in exports.iter().filter(|e| !e.module.is_empty() && e.local != STAR_EXPORT) {
+                for from in self.module_files(file, &e.module) {
+                    self.exported_from(from, &e.local, &mut HashSet::new(), &mut out);
+                }
+            }
+        }
+        out
     }
 
     /// file が `name` として公開している定義。`export { a as name } from` と `export *` を順にたどる。

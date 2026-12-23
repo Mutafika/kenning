@@ -34,7 +34,9 @@ The first query with this version rebuilds older automatic indexes.
   Use `kenning read ContentView::body lang:swift` for SwiftUI. Cross-file calls remain candidates.
 - TS and Swift use Tree-sitter on UTF-8 files up to 1 MiB. Confirmed edges are syntax matches.
   There is no compiler type checking or cross-language binding resolution. Check overloaded names,
-  dynamic dispatch and shadowed names. Test discovery recognizes `test` / `it` callbacks, including `.only`,
+  dynamic dispatch and shadowed names. In TS, `this.save()` is confirmed only where `this` is the enclosing
+  class declaration. In plain functions (unless typed `this: Foo`), object methods and class expressions it
+  stays a candidate. Test discovery recognizes `test` / `it` callbacks, including `.only`,
   `.skip` and `.each`, and Swift `@Test` or `test…` methods in `…Tests` or `XCTestCase` classes. Calls in
   `beforeEach` or a `describe` body belong to no single test. `tests` reports their count.
 - Rust retains syn and optional rust-analyzer. `bake`, SCIP references, `impls`, `changes`,
@@ -110,8 +112,10 @@ kenning uncovered [facet...]        # fn/methods no test reaches statically (#8)
                                     #   separately. The main use is unsafe:1
 kenning search  kind:fn callers:0 namecalls:0 test:0  # the one-level version (in-degree 0). Names that appear lexically
                                     #   outside their definition are dropped automatically (DSL macros etc.; `--no-lexical`
-                                    #   turns it off). (callers = confirmed / namecalls = name matches. Only confirmed at 0 =
-                                    #   "maybe an unresolved call".) For methods add `traitimpl:0` (trait impls are called
+                                    #   turns it off), and so are TS definitions another file imports under any name
+                                    #   (default import, `as`, `import * as`, `import()`, `require()`).
+                                    #   (callers = confirmed / namecalls = name matches plus calls through a renamed import.
+                                    #   Only confirmed at 0 = "maybe an unresolved call".) For methods add `traitimpl:0` (trait impls are called
                                     #   through the trait, so they are structurally 0)
 kenning outline <path|dir>          # file structure without reading it. `.` = map of the repo. .md/.toml/.yml = heading
                                     #   structure = the table of contents for read <file>#…. For a dir, a map of its files

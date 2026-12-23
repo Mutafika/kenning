@@ -278,7 +278,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     let ref_cap = if scip_path.is_some() { (n_files_est * 400).max(code_kb * 24).max(32_768) * cap_mult } else { 1_024 };
     let impl_cap = (n_files_est * 16).max(code_kb).max(1_024) * cap_mult; // impl Trait for Type edge
     let extref_cap = if scip_path.is_some() { (n_files_est * 100).max(8_192) * cap_mult } else { 1_024 };
-    let export_cap = (code_kb * 3).max(1_024) * cap_mult; // `export { .. }` 1 名前 = 1 行
+    let export_cap = (code_kb * 8).max(1_024) * cap_mult; // `export { .. }` と別名の import 1 名前 = 1 行
     let field_cap = sym_cap; // field 数は定義数と同程度
     let max_entities = (file_cap + dir_cap + sym_cap + call_cap + ref_cap + impl_cap + extref_cap + field_cap + export_cap) * 11 / 10; // +10% 余白
     // vocab の語数 (文字列の種類) は entity 数と比例しない。enchudb 既定の max_entities × 16 は実需の数百倍で、

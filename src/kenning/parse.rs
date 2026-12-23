@@ -1048,7 +1048,7 @@ pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, ro
         .set("cfg_uses", facts.cfg_uses.join(" ").as_str())
         .commit()
         .unwrap();
-    acc.other_names.extend(facts.exports.iter().map(|e| e.exported.clone()));
+    acc.other_names.extend(facts.exports.iter().map(|e| e.exported.clone()).filter(|name| !name.is_empty()));
     acc.exports.extend(facts.exports.into_iter().map(|e| (file_eid, e)));
     let rel_path = rel_of(path_s, root);
     if lang == LANG_RUST { acc.file_by_rel.insert(rel_path.clone(), file_eid); }

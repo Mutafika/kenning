@@ -972,7 +972,10 @@ pub(crate) fn search_hits(db: &Database, sym_t: &Table, call_t: &Table, paths: &
                 let lang = num(sym_t.entity(e).get("lang"));
                 let matches = call_t.where_eq("callee", name.as_str()).where_eq("lang", lang);
                 let count = if lang == LANG_RUST { matches.count().unwrap_or(0) } else {
-                    matches.find().unwrap_or_default().into_iter().filter(|&c| active_call(call_t, c)).count()
+                    // 別名の import (`import renamed from`) を通った呼び出しは名前では当たらない。行き先からも数える
+                    let mut calls: HashSet<EntityId> = matches.find().unwrap_or_default().into_iter().collect();
+                    calls.extend(calls_targeting(call_t, e));
+                    calls.into_iter().filter(|&c| active_call(call_t, c)).count()
                 };
                 if count != n {
                     return false;
@@ -990,10 +993,17 @@ pub(crate) fn search_hits(db: &Database, sym_t: &Table, call_t: &Table, paths: &
         let before = hits.len();
         let used = names_used_lexically(paths, sym_t, &hits, &dead_set);
         hits.retain(|e| !used.contains(&txt(sym_t.entity(*e).get("name"))));
+        // TS は別の名前で import できるので、元の名前が字句に出ないことは未使用の根拠にならない
+        if hits.iter().any(|&e| num(sym_t.entity(e).get("lang")) == LANG_TS)
+            && let (Some(files), Some(exports)) = (db.get_table("file"), db.get_table("export"))
+        {
+            let imported = languages::Definitions::load(&files, sym_t, &exports).imported();
+            hits.retain(|e| !imported.contains(e));
+        }
         let dropped = before - hits.len();
         if dropped > 0 {
             applied.push(format!("lexical -{dropped}"));
-            println!("# lexical check dropped {dropped} (the name appears outside its definition — comments/strings count too, to stay safe). Use `--no-lexical` to see them");
+            println!("# lexical check dropped {dropped} (the name appears outside its definition — comments/strings count too, to stay safe — or another TypeScript file imports it). Use `--no-lexical` to see them");
         }
     }
     // edge facet: 本体が X を呼ぶ sym だけ残す (grep には表現できない sym facet × call edge の AND)。
