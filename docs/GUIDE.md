@@ -36,7 +36,11 @@ The first query with this version rebuilds older automatic indexes.
   There is no compiler type checking or cross-language binding resolution. Check overloaded names,
   dynamic dispatch and shadowed names. In TS, `this.save()` is confirmed only where `this` is the enclosing
   class declaration. In plain functions (unless typed `this: Foo`), object methods and class expressions it
-  stays a candidate. Test discovery recognizes `test` / `it` callbacks, including `.only`,
+  stays a candidate. `x.save()` is confirmed when the type of `x` is written down: a parameter, variable, field or
+  return type annotation, `new Repo()`, an array element (`repos.map(r => …)`, `for (const r of repos)`), `await` on
+  `Promise<Repo>`, and methods inherited through `extends`. Unions, type parameters, inferred return types and
+  expressions tested with `instanceof` or a type guard stay candidates. A call to an overloaded TS function points at
+  its implementation. Test discovery recognizes `test` / `it` callbacks, including `.only`,
   `.skip` and `.each`, and Swift `@Test` or `test…` methods in `…Tests` or `XCTestCase` classes. Calls in
   `beforeEach` or a `describe` body belong to no single test. `tests` reports their count.
 - Rust retains syn and optional rust-analyzer. `bake`, SCIP references, `impls`, `changes`,

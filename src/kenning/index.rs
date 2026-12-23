@@ -280,7 +280,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     let extref_cap = if scip_path.is_some() { (n_files_est * 100).max(8_192) * cap_mult } else { 1_024 };
     let export_cap = (code_kb * 8).max(1_024) * cap_mult; // `export { .. }` と別名の import 1 名前 = 1 行
     let field_cap = sym_cap; // field 数は定義数と同程度
-    let max_entities = (file_cap + dir_cap + sym_cap + call_cap + ref_cap + impl_cap + extref_cap + field_cap + export_cap) * 11 / 10; // +10% 余白
+    let max_entities = (file_cap + dir_cap + sym_cap + call_cap + ref_cap + impl_cap + extref_cap + field_cap * 2 + export_cap) * 11 / 10; // +10% 余白
     // vocab の語数 (文字列の種類) は entity 数と比例しない。enchudb 既定の max_entities × 16 は実需の数百倍で、
     // hash 索引は予約全域に slot が散るので予約 ≒ disk 消費になる (#15、充填 0.2〜0.6%)。実測の語数は
     // call-site の 0.4〜0.7 倍 (4 repo) — call 枠 (実数の ~2.6 倍で見積もり済み) + 定義・file・外部 symbol の名前で
@@ -408,17 +408,20 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         .build()
         .unwrap();
     // struct field の型 (受け手の連鎖 `self.cfg.run()` をたどる材料)。file 別 = 増分 update で purge/再挿入。
-    db.table("field")
-        .tag("strukt")
-        .tag("name")
-        .tag("ty")
-        .tag("root")
-        .tag("arg")
-        .tag("arg_root")
-        .ref_to("file", "file")
-        .with_capacity(field_cap)
-        .build()
-        .unwrap();
+    // member = TS の class / interface の member・戻り値・継承元の型 (受け手の型をたどる材料)。Rust の解決と混ぜない。
+    for name in ["field", "member"] {
+        db.table(name)
+            .tag("strukt")
+            .tag("name")
+            .tag("ty")
+            .tag("root")
+            .tag("arg")
+            .tag("arg_root")
+            .ref_to("file", "file")
+            .with_capacity(field_cap)
+            .build()
+            .unwrap();
+    }
     // TS の宣言に付かない export (`export { a as b } from`、`export *`、default)。file 別 = 増分で purge/再挿入。
     db.table("export")
         .tag("exported")
@@ -486,6 +489,8 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
     }
     let export_t = db.get_table("export").unwrap();
     languages::insert_exports(&export_t, &acc.exports);
+    let member_t = db.get_table("member").unwrap();
+    insert_fields(&member_t, &acc.members);
     let field_types = {
         let mut m = FieldTypes::new();
         for (_, f) in &acc.fields {
@@ -494,7 +499,7 @@ pub(crate) fn run_index_inner(dir: &str, path: &str, tmp: &str, scip_path: Optio
         m
     };
     let for_all: HashSet<String> = acc.impls.iter().filter(|i| i.for_all).map(|i| i.trait_name.clone()).collect();
-    let rz = Resolver::new(&acc.defs, &file_t, &sym_t, &export_t, field_types, for_all);
+    let rz = Resolver::new(&acc.defs, &file_t, &sym_t, &export_t, &member_t, field_types, for_all);
     for cs in &acc.pending {
         if cs.lang == LANG_RUST && (cs.as_value || cs.in_macro) && !acc.defs.contains_key(&cs.name) {
             continue; // 定義表に無い名前 = 局所変数 / 外部。call 表をノイズで膨らませない

@@ -997,7 +997,7 @@ pub(crate) fn search_hits(db: &Database, sym_t: &Table, call_t: &Table, paths: &
         if hits.iter().any(|&e| num(sym_t.entity(e).get("lang")) == LANG_TS)
             && let (Some(files), Some(exports)) = (db.get_table("file"), db.get_table("export"))
         {
-            let imported = languages::Definitions::load(&files, sym_t, &exports).imported();
+            let imported = languages::Definitions::load(&files, sym_t, &exports, None).imported();
             hits.retain(|e| !imported.contains(e));
         }
         let dropped = before - hits.len();

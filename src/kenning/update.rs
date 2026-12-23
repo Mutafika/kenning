@@ -91,6 +91,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
     let impl_t = db.get_table("impl"); // 旧 index には無い (Option)
     let field_t = db.get_table("field");
     let export_t = db.get_table("export").unwrap();
+    let member_t = db.get_table("member").unwrap();
     let t = Instant::now();
     // 走査**開始**時刻を焼く (完了時刻ではない)。理由は run_index_inner の started_at と同じ — この
     // update 中に編集されたファイルを、次のクエリの mtime 判定で必ず拾い直せるようにする (#13)。
@@ -217,14 +218,17 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
     let mut affected_other = HashSet::new();
     let mut config_changed = to_add.iter().any(|(p, _)| languages::is_ts_config(Path::new(p)));
     let mut removed_ts = HashSet::new();
+    let (mut old_shape, mut new_shape) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
     for eid in &to_remove {
         let f = file_t.entity(*eid);
         let path = txt(f.get("path"));
         config_changed |= languages::is_ts_config(Path::new(&path));
         removed_ts.extend((num(f.get("lang")) == LANG_TS).then_some(path));
+        languages::type_shape(&member_t, &export_t, &file_t, *eid, &mut old_shape);
         let names = if num(f.get("lang")) == LANG_RUST { &mut affected } else { &mut affected_other };
         purge_file(&sym_t, &call_t, &file_t, impl_t.as_ref(), field_t.as_ref(), *eid, names);
         languages::purge_exports(&export_t, *eid, &mut affected_other);
+        languages::purge_members(&member_t, *eid);
     }
 
     // 5. 追加/変更ファイルを parse して新 sym を挿入 + call-site を持ち越す。
@@ -259,6 +263,11 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
     if let Some(ft) = &field_t {
         insert_fields(ft, &acc.fields);
     }
+    insert_fields(&member_t, &acc.members);
+    let added: HashSet<EntityId> = acc.members.iter().map(|(file, _)| *file).chain(acc.exports.iter().map(|(file, _)| *file)).collect();
+    for file in added {
+        languages::type_shape(&member_t, &export_t, &file_t, file, &mut new_shape);
+    }
 
     // 6. 全 sym から global defs を再構築 (新旧すべて反映、再パース不要)。
     let defs = build_defs_from_table(&sym_t);
@@ -268,7 +277,7 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
             for_all.insert(txt(it.entity(e).get("trait_name")));
         }
     }
-    let rz = Resolver::new(&defs, &file_t, &sym_t, &export_t, load_field_types(field_t.as_ref()), for_all);
+    let rz = Resolver::new(&defs, &file_t, &sym_t, &export_t, &member_t, load_field_types(field_t.as_ref()), for_all);
 
     // 7. incoming 再解決: 影響名を callee に持つ「既存 (=未変更ファイル) の call」を
     //    delete + 再挿入して callee_sym/res を最新化。この時点で存在する該当 call は
@@ -319,6 +328,14 @@ pub(crate) fn update_inner(db: Database, dir: &str, scan: UpdateScan, why: &str)
     if config_changed {
         for ce in call_t.where_eq("lang", LANG_TS).find().unwrap() {
             if !txt(call_t.entity(ce).get("qual_root")).is_empty() && seen.insert(ce) {
+                targets.push(ce);
+            }
+        }
+    }
+    if config_changed || old_shape != new_shape {
+        // 型の member・継承・公開名が変われば、名前の一致しない呼び出し (`a.b.save()` の b の型) の行き先も変わる。
+        for ce in call_t.where_eq("lang", LANG_TS).find().unwrap() {
+            if !txt(call_t.entity(ce).get("recv_ty")).is_empty() && seen.insert(ce) {
                 targets.push(ce);
             }
         }

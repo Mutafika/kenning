@@ -3361,6 +3361,9 @@ fn ts_this_is_confirmed_only_when_it_is_the_class() {
     ;[1].forEach(() => this.save())
     const own = function (this: A) { this.save() }
   }
+  loose(this: any) {
+    this.save()
+  }
 }
 class B { save() {} }
 "#),
@@ -3372,6 +3375,154 @@ class B { save() {} }
     assert!(confirmed_at(&db, &["save", "B"]).is_empty());
     assert!(confirmed_at(&db, &["stop"]).is_empty());
     assert_eq!(confirmed_at(&db, &["stop2"]), ["generic.ts:3"]);
+}
+
+/// 受け手の型は、注釈・`new`・field・戻り値・継承から 1 段ずつ決める。
+#[test]
+fn ts_receivers_are_resolved_from_written_types() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[
+        ("repo.ts", r#"export class Base { flush() {} }
+export class Repo extends Base {
+  save() {}
+  static open(): Repo { return new Repo() }
+  chain(): this { return this }
+  async later(): Promise<Repo> { return this }
+}
+export class Other { save() {} flush() {} }
+export const shared = new Repo()
+export function makeRepo(): Repo { return new Repo() }
+"#),
+        ("svc.ts", r#"import { Repo as R, shared, makeRepo } from './repo'
+export class Svc {
+  own = new R()
+  constructor(private repo: R, readonly maybe?: R | undefined) {}
+  async go(arg: R) {
+    arg.save()
+    this.repo.save()
+    this.own.save()
+    this.maybe?.save()
+    R.open().save()
+    makeRepo().save()
+    shared.save()
+    arg.chain().chain().save()
+    const local = await arg.later()
+    local.save()
+    ;(local as R).save()
+    this.repo.flush()
+  }
+}
+function many(rs: R[], ro: readonly R[]) {
+  rs.map(async (r) => { r.save() })
+  ro.forEach(r => r.save())
+  for (const r of rs) r.save()
+  rs[0].save()
+}
+class Sub extends R { run() { this.flush(); super.save() } }
+"#),
+    ]);
+    index(&dir, &db);
+    let lines = |r: std::ops::RangeInclusive<u32>, more: &[u32]| {
+        let mut v: Vec<String> = r.chain(more.iter().copied()).map(|l| format!("svc.ts:{l}")).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(confirmed_at(&db, &["save", "Repo"]), lines(6..=13, &[15, 16, 21, 22, 23, 24, 26]));
+    assert_eq!(confirmed_at(&db, &["flush", "Base"]), lines(17..=17, &[26]));
+    assert!(confirmed_at(&db, &["save", "Other"]).is_empty());
+}
+
+/// 書いてある型と違う型になりうる所は確定しない。
+#[test]
+fn ts_receivers_stay_candidates_when_the_type_is_unclear() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[
+        ("m.ts", r#"export class A { save() {} }
+export class B extends A { save() {} }
+export class C { save() {} }
+class Dup { save() {} }
+interface Dup { more(): void }
+declare function isB(a: A): a is B
+function narrowed(a: A) { if (a instanceof B) a.save() }
+function guarded(b: A) { if (isB(b)) b.save() }
+function either(c: A | C) { c.save() }
+function generic<A>(d: A) { d.save() }
+function hidden(A: { new (): C }) { new A().save() }
+function shadow(e: A, xs: any[]) { xs.forEach(e => e.save()) }
+function merged(f: Dup) { f.save() }
+function untyped(g) { g.save() }
+function local() { class A { save() {} } const h = new A(); h.save() }
+class P extends A { save: any; go() { this.save() } }
+function prop(p: P) { p.save() }
+function keyed(as: A[], o: A) { as.reduce(x => x.save()); for (const k in o) k.save(); as.map((i, n) => n.save()) }
+"#),
+        ("ext.ts", "import { A } from 'somewhere'\nfunction outside(a: A) { a.save() }\n"),
+    ]);
+    index(&dir, &db);
+    for class in ["A", "B", "C", "Dup"] {
+        assert!(confirmed_at(&db, &["save", class]).is_empty(), "{class}: {}", query(&["callers", "save", class], &db));
+    }
+}
+
+/// 型ガードが効くのはその関数の中だけ。別の関数の同じ名前の引数は確定する。
+#[test]
+fn ts_type_guards_only_affect_their_own_function() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[(
+        "m.ts",
+        "class A { save() {} }\nclass B extends A { save() {} }\nfunction f(x: A) {\n  if (x instanceof B) [1].forEach(() => x.save())\n}\nfunction g(x: A) {\n  x.save()\n}\n",
+    )]);
+    index(&dir, &db);
+    assert_eq!(confirmed_at(&db, &["save", "A"]), ["m.ts:7"]);
+}
+
+/// overload の呼び出しは実装に届き、戻り値の型も使える。Swift の同名関数は別物なので決めない。
+#[test]
+fn ts_overloads_resolve_to_the_implementation() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    write_files(&dir, &[
+        ("m.ts", "export class Obs { pipe() {} }\nexport function of(a: number): Obs\nexport function of(a: string): Obs\nexport function of(a: any): Obs { return new Obs() }\n\
+                  export function mix(a: number): Obs\nexport function mix(a: any): any {}\n"),
+        ("u.ts", "import { of, mix } from './m'\nexport function go() {\n  of(1)\n  of('a').pipe()\n  mix(1).pipe()\n}\n"),
+        ("s.swift", "func f(_ a: Int) {}\nfunc f(_ a: String) {}\nfunc g() { f(1) }\n"),
+    ]);
+    index(&dir, &db);
+    assert_eq!(confirmed_at(&db, &["of", "-", "path:m.ts"]), ["u.ts:3", "u.ts:4"]);
+    assert_eq!(confirmed_at(&db, &["pipe"]), ["u.ts:4"]);
+    assert!(confirmed_at(&db, &["f", "-", "path:s.swift"]).is_empty());
+}
+
+/// 型の側だけが変わった編集 (呼び出しの名前は変わらない) でも、作り直した索引と同じ答えになる。
+#[test]
+fn ts_receiver_types_follow_edits_in_other_files() {
+    let dir = tmp();
+    let db = dir.join("k.db");
+    let model = |field: &str, base: &str, ret: &str| {
+        format!("import {{ One, Two }} from './impl'\nexport class Box extends {base} {{\n  item: {field}\n  get2(): {ret} {{ return null! }}\n}}\n")
+    };
+    write_files(&dir, &[
+        ("impl.ts", "export class One { save() {} close() {} }\nexport class Two { save() {} close() {} }\n"),
+        ("model.ts", &model("One", "One", "One")),
+        ("use.ts", "import { Box } from './model'\nfunction go(b: Box) {\n  b.item.save()\n  b.close()\n  b.get2().save()\n}\n"),
+    ]);
+    index(&dir, &db);
+    assert_eq!(confirmed_at(&db, &["save", "One"]), ["use.ts:3", "use.ts:5"]);
+    assert_eq!(confirmed_at(&db, &["close", "One"]), ["use.ts:4"]);
+    for (field, base, ret, save, close) in [
+        ("Two", "One", "One", vec!["use.ts:3"], vec![]),
+        ("Two", "Two", "One", vec!["use.ts:3"], vec!["use.ts:4"]),
+        ("One", "One", "Two", vec!["use.ts:5"], vec![]),
+        ("One", "One", "One", vec![], vec![]),
+    ] {
+        write_files(&dir, &[("model.ts", &model(field, base, ret))]);
+        update(&dir, &db);
+        assert_eq!(confirmed_at(&db, &["save", "Two"]), save, "{field} {base} {ret}");
+        assert_eq!(confirmed_at(&db, &["close", "Two"]), close, "{field} {base} {ret}");
+    }
 }
 
 /// `export default function save` が公開するのは default だけ。同じ名前の named import は `export *` の先に届く。

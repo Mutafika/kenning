@@ -804,6 +804,7 @@ pub(crate) struct Acc {
     pub(crate) defs: HashMap<String, Vec<SymDef>>, // name → 定義群 (syn 解決用)
     pub(crate) pending: Vec<CallSite>,             // 未解決 call-site
     pub(crate) impls: Vec<ImplEdge>,               // impl Trait for Type edge
+    pub(crate) members: Vec<(EntityId, RawField)>, // TS の class / interface の member の型
     pub(crate) fields: Vec<(EntityId, RawField)>,  // struct の field の型 (file eid 付き、挿入は呼び側)
     pub(crate) scip: Option<Scip>,                 // Some なら SCIP 位置 join で正確解決
     pub(crate) sym_by_symbol: HashMap<String, EntityId>, // SCIP symbol 文字列 → 自 index の sym eid (0 = 複数定義に衝突)
@@ -843,6 +844,7 @@ pub(crate) struct FileFacts {
     /// item 直下のマクロ (`criterion_group!(benches, bench_tie, …)`) の中の参照。
     /// 関数の中ではないので caller となる sym が無い = caller 無しの call 行として持つ。
     pub(crate) item_calls: Vec<RawCall>,
+    pub(crate) members: Vec<RawField>,
     pub(crate) fields: Vec<RawField>,
     /// `cfg_not_*!` の中で宣言された子 module 名 (`cfg_not_has_atomic_u64! { mod atomic_u64_as_mutex; }`)。
     pub(crate) gated_mods: Vec<String>,
@@ -1155,6 +1157,7 @@ pub(crate) fn insert_file_facts(file_t: &Table, sym_t: &Table, acc: &mut Acc, ro
     for im in facts.impls {
         acc.impls.push(ImplEdge { trait_name: im.trait_name, type_name: im.type_name, for_all: im.for_all, file: file_eid, line: im.line });
     }
+    acc.members.extend(facts.members.into_iter().map(|f| (file_eid, f)));
     acc.fields.extend(facts.fields.into_iter().map(|f| (file_eid, f)));
 }
 
@@ -1550,7 +1553,7 @@ pub(crate) fn walk_item(it: &syn::Item, ctx: &mut Ctx, out: &mut FileFacts) {
 /// 名前解決の材料: 定義表 + 「repo の内側」とみなす出どころ (crate 名 / module 名 / crate・self・super)。
 /// 出どころが外 (`std` / 依存 crate) の型名・修飾は、同名の自前の定義と結び付けない。
 pub(crate) struct Resolver<'a> {
-    other: languages::Definitions,
+    other: languages::Definitions<'a>,
     pub(crate) defs: &'a HashMap<String, Vec<SymDef>>,
     local_roots: HashSet<String>,
     /// どこからでも内側の出どころ (workspace の crate 名と `crate` / `self` / `super` / `Self`)。
@@ -1589,7 +1592,7 @@ fn target_root_file(path: &str) -> bool {
 impl<'a> Resolver<'a> {
     /// `rs_paths` = index 対象の .rs (module 名 = file 名 / mod.rs の dir 名を内側に数える)。
     /// `file_t` = index 済みの file 表 (crate 名 / path / 言語)。
-    pub(crate) fn new(defs: &'a HashMap<String, Vec<SymDef>>, file_t: &Table, sym_t: &Table, export_t: &Table, fields: FieldTypes, for_all_traits: HashSet<String>) -> Self {
+    pub(crate) fn new(defs: &'a HashMap<String, Vec<SymDef>>, file_t: &Table, sym_t: &Table<'a>, export_t: &Table, member_t: &Table<'a>, fields: FieldTypes, for_all_traits: HashSet<String>) -> Self {
         let mut files: HashMap<EntityId, (String, String)> = HashMap::new();
         for e in file_t.where_eq("lang", LANG_RUST).find().unwrap_or_default() {
             let er = file_t.entity(e);
@@ -1663,7 +1666,7 @@ impl<'a> Resolver<'a> {
             }
         }
         let variants = fields.keys().filter_map(|(_, f)| f.split_once('.').map(|(v, _)| v.to_string())).collect();
-        Resolver { other: languages::Definitions::load(file_t, sym_t, export_t), defs, local_roots, crate_roots, mod_crates, fields, files, traits, for_all_traits, types, gated_files, cond_region, cfg_ext_names, variants }
+        Resolver { other: languages::Definitions::load(file_t, sym_t, export_t, Some(member_t)), defs, local_roots, crate_roots, mod_crates, fields, files, traits, for_all_traits, types, gated_files, cond_region, cfg_ext_names, variants }
     }
     /// 呼び出し元 (file) から定義 `d` を確定先にしてよいか。cfg 付きの定義 / 条件付き module の中の定義は、
     /// 同じ file / 同じ条件付き module の中からの呼び出しだけ (外からは cfg 付きの re-export 越しに別の実体に

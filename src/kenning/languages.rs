@@ -4,6 +4,9 @@
 use super::*;
 use tree_sitter::Node;
 
+mod ts_types;
+pub(crate) use ts_types::{purge_members, type_shape};
+
 fn text<'s>(node: Node<'_>, src: &'s str) -> &'s str {
     &src[node.byte_range()]
 }
@@ -239,42 +242,47 @@ fn whole_module<'s>(node: Node<'_>, src: &'s str) -> Option<&'s str> {
     Some(text(module, src).trim_matches(['"', '\'']))
 }
 
+/// 関数が引数として宣言した `this`。
+fn this_param(function: Node<'_>) -> Option<Node<'_>> {
+    let param = field(function, "parameters")?.named_child(0)?;
+    field(param, "pattern").filter(|p| p.kind() == "this").map(|_| param)
+}
+
 /// `function (this: Foo<T>, …)` の Foo。
 fn this_type<'s>(function: Node<'_>, src: &'s str) -> Option<&'s str> {
-    let param = field(function, "parameters")?.named_child(0)?;
-    field(param, "pattern").filter(|p| p.kind() == "this")?;
-    let mut ty = field(param, "type")?.named_child(0)?;
+    let mut ty = field(this_param(function)?, "type")?.named_child(0)?;
     if ty.kind() == "generic_type" {
         ty = field(ty, "name")?;
     }
     Some(text(ty, src))
 }
 
-/// `this` が、囲む class 宣言の実体 (か class 自身) を指すか。普通の関数は `this` を呼ばれ方で決めるので、型に
+/// `this` が指す class 宣言と、class 自身 (static 側) か。普通の関数は `this` を呼ばれ方で決めるので、型に
 /// その class が書いてある時だけ。object の method とクラス式の中の `this` は外側の class ではない。
-fn this_is_class(node: Node<'_>, src: &str) -> bool {
+fn this_class<'t>(node: Node<'t>, src: &str) -> Option<(Node<'t>, bool)> {
     let mut cur = node;
     while let Some(p) = cur.parent() {
         cur = p;
         match cur.kind() {
             "function_expression" | "function_declaration" | "generator_function" | "generator_function_declaration" => {
-                let Some(ty) = this_type(cur, src) else { return false };
+                let ty = this_type(cur, src)?;
                 while !matches!(cur.kind(), "class_declaration" | "abstract_class_declaration") {
-                    let Some(p) = cur.parent() else { return false };
-                    cur = p;
+                    cur = cur.parent()?;
                 }
-                return field(cur, "name").is_some_and(|n| text(n, src) == ty);
+                return field(cur, "name").filter(|n| text(*n, src) == ty).map(|_| (cur, false));
             }
             "method_definition" | "public_field_definition" | "class_static_block" => {
-                return cur
-                    .parent()
-                    .and_then(|body| body.parent())
-                    .is_some_and(|c| matches!(c.kind(), "class_declaration" | "abstract_class_declaration"));
+                let declared = this_param(cur);
+                let is_static = cur.kind() == "class_static_block" || (0..cur.child_count()).any(|i| cur.child(i as u32).is_some_and(|n| n.kind() == "static"));
+                let class = cur.parent()?.parent().filter(|c| matches!(c.kind(), "class_declaration" | "abstract_class_declaration"));
+                // `run(this: any)` のように書いてあれば、class ではなくその型
+                let written = declared.is_none() || this_type(cur, src).is_some_and(|ty| class.and_then(|c| field(c, "name")).is_some_and(|n| text(n, src) == ty));
+                return class.filter(|_| written).map(|c| (c, is_static));
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
 // 式として値を渡す位置だけを拾う。引数ラベル、宣言名、型、通常の文字列や
@@ -323,7 +331,8 @@ fn unwrapped(mut n: Node<'_>) -> Option<Node<'_>> {
     Some(n)
 }
 
-fn call(node: Node<'_>, src: &str, lang: u32) -> Option<RawCall> {
+/// 呼び出し (か値としての参照) と、その受け手の式。
+fn call<'t>(node: Node<'t>, src: &str, lang: u32) -> Option<(RawCall, Option<Node<'t>>)> {
     let mut as_value = false;
     let callee = match node.kind() {
         "call_expression" if lang == LANG_SWIFT => {
@@ -381,19 +390,20 @@ fn call(node: Node<'_>, src: &str, lang: u32) -> Option<RawCall> {
     if name.is_missing() || ident.is_empty() {
         return None;
     }
-    Some(RawCall {
+    let call = RawCall {
         name: ident.into(),
         line: name.start_position().row as u32 + 1,
         col: name.start_byte() as u32, // TS / Swift ではローカル束縛の範囲との照合用
         is_method: receiver.is_some(),
         self_recv: receiver.is_some_and(|r| match text(r, src) {
-            "this" => lang == LANG_TS && this_is_class(r, src),
+            "this" => lang == LANG_TS && this_class(r, src).is_some(),
             "self" | "Self" => lang == LANG_SWIFT,
             _ => false,
         }),
         as_value,
         ..Default::default()
-    })
+    };
+    Some((call, receiver))
 }
 
 // コンテナと呼び出し元を分ける。SwiftUI の body やアロー関数も呼び出し元を持つ。
@@ -607,9 +617,14 @@ pub(super) fn extract(path: &Path, src: &str, lang: u32) -> Option<FileFacts> {
     let mut out = FileFacts { hash: hash_u32(src), loc: src.lines().count() as u32, ..Default::default() };
     // 名前 → (見える範囲, 関数の中の定義ならその所有者)。所有者なし = 引数 / 局所変数。
     let mut locals = HashMap::<&str, Vec<(Span, Option<String>)>>::new();
+    let mut types = ts_types::Types::default();
+    let mut receivers = Vec::new(); // (呼び出し元の定義, 何番目の呼び出しか, 受け手の式)
     let mut stack = vec![(root, Scope::default())];
     while let Some((node, mut scope)) = stack.pop() {
         let outer = scope;
+        if lang == LANG_TS {
+            types.visit(node, src);
+        }
         let test = lang == LANG_TS && node.kind() == "call_expression" && scope.owner.is_none();
         let test_sym = test.then(|| ts_test(node, src)).flatten();
         let is_runner = test_sym.is_some();
@@ -643,14 +658,25 @@ pub(super) fn extract(path: &Path, src: &str, lang: u32) -> Option<FileFacts> {
         if lang == LANG_TS && let Some(module) = whole_module(node, src) {
             out.exports.push(Export { exported: String::new(), local: DEFAULT_EXPORT.into(), module: module.into() });
         }
-        if !is_runner && let Some(rc) = call(node, src, lang) {
-            if let Some(i) = scope.owner {
-                out.syms[i].calls.push(rc);
-            } else {
-                out.item_calls.push(rc);
+        if !is_runner && let Some((rc, receiver)) = call(node, src, lang) {
+            let calls = match scope.owner {
+                Some(i) => &mut out.syms[i].calls,
+                None => &mut out.item_calls,
+            };
+            if lang == LANG_TS && !rc.as_value && let Some(r) = receiver {
+                receivers.push((scope.owner, calls.len(), r));
             }
+            calls.push(rc);
         }
         stack.extend(children(node).into_iter().rev().map(|child| (child, scope)));
+    }
+    if lang == LANG_TS {
+        let inference = ts_types::Inference { types: &types, imports: &imports, src };
+        for (owner, i, receiver) in receivers {
+            let calls = owner.map_or(&mut out.item_calls, |o| &mut out.syms[o].calls);
+            calls[i].recv = inference.receiver(receiver);
+        }
+        out.members = inference.fields();
     }
     for calls in out.syms.iter_mut().map(|s| &mut s.calls).chain([&mut out.item_calls]) {
         calls.retain_mut(|c| {
@@ -826,6 +852,7 @@ impl Aliases {
     }
 }
 
+#[derive(Clone)]
 struct Definition {
     id: EntityId,
     file: EntityId,
@@ -840,14 +867,21 @@ struct Definition {
     is_const: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct Definitions {
+type ByName = HashMap<(u32, String), Vec<Definition>>;
+
+pub(crate) struct Definitions<'a> {
+    syms: Table<'a>,
+    member_t: Option<Table<'a>>,
     paths: HashMap<EntityId, PathBuf>,
     /// TS の file を、path そのものと拡張子を除いた path の両方から引く。
     ts_files: HashMap<PathBuf, Vec<EntityId>>,
     exports: HashMap<EntityId, Vec<Export>>,
     aliases: HashMap<PathBuf, Aliases>,
-    by_name: HashMap<(u32, String), Vec<Definition>>,
+    by_name: ByName,
+    /// TS の class / interface / 型の別名 / enum。値の側 (`by_name`) とは別の名前空間。
+    types: ByName,
+    members: std::cell::RefCell<HashMap<EntityId, std::rc::Rc<ts_types::Members>>>,
+    type_cache: std::cell::RefCell<ts_types::TypeCache>,
     consts: HashSet<EntityId>,
 }
 
@@ -894,9 +928,21 @@ pub(crate) fn spread_through_exports(export_t: &Table, names: &mut HashSet<Strin
     }
 }
 
-impl Definitions {
-    pub(crate) fn load(files: &Table, syms: &Table, exports: &Table) -> Self {
-        let mut out = Self::default();
+impl<'a> Definitions<'a> {
+    pub(crate) fn load(files: &Table, syms: &Table<'a>, exports: &Table, members: Option<&Table<'a>>) -> Self {
+        let mut out = Self {
+            syms: syms.clone(),
+            member_t: members.cloned(),
+            paths: HashMap::new(),
+            ts_files: HashMap::new(),
+            exports: HashMap::new(),
+            aliases: HashMap::new(),
+            by_name: HashMap::new(),
+            types: HashMap::new(),
+            members: Default::default(),
+            type_cache: Default::default(),
+            consts: HashSet::new(),
+        };
         for lang in [LANG_TS, LANG_SWIFT] {
             for f in files.where_eq("lang", lang).find().unwrap() {
                 let path = PathBuf::from(txt(files.entity(f).get("path")));
@@ -910,12 +956,14 @@ impl Definitions {
                 let s = syms.entity(id);
                 let kind = num(s.get("kind"));
                 let is_const = lang == LANG_TS && kind == K_CONST;
-                if !is_const && !matches!(kind, K_FN | K_METHOD | K_CLASS | K_STRUCT | K_ACTOR) {
+                let is_type = lang == LANG_TS && matches!(kind, K_CLASS | K_INTERFACE | K_TYPE | K_ENUM);
+                if !is_const && !is_type && !matches!(kind, K_FN | K_METHOD | K_CLASS | K_STRUCT | K_ACTOR) {
                     continue;
                 }
                 if is_const {
                     out.consts.insert(id);
                 }
+                let name = txt(s.get("name"));
                 let d = Definition {
                     id,
                     file: ref_of(s.get("file")),
@@ -925,7 +973,12 @@ impl Definitions {
                     is_type: matches!(kind, K_CLASS | K_STRUCT | K_ACTOR),
                     is_const,
                 };
-                out.by_name.entry((lang, txt(s.get("name")))).or_default().push(d);
+                if is_type {
+                    out.types.entry((lang, name.clone())).or_default().push(d.clone());
+                }
+                if !is_type || kind == K_CLASS {
+                    out.by_name.entry((lang, name)).or_default().push(d);
+                }
             }
         }
         if out.ts_files.is_empty() {
@@ -958,6 +1011,9 @@ impl Definitions {
         // (`fetch()` や npm の同名と、無関係な const fetch を結ばない)。
         let known = named.iter().any(|d| !d.is_const || (!sources.is_empty() && !cs.as_value));
         let unknown = if cs.as_value { R_PENDING_VALUE } else { R_EXTERNAL };
+        if cs.is_method && !cs.as_value && known && !cs.self_recv && let Some(target) = self.receiver_target(cs) {
+            return (Some(target), R_QUALIFIED);
+        }
         if cs.is_method && !cs.self_recv {
             return (None, if !known { unknown } else if cs.as_value { R_VALUE } else { R_METHOD });
         }
@@ -967,7 +1023,7 @@ impl Definitions {
             let mut found = HashSet::new();
             let mut seen = HashSet::new();
             for file in sources {
-                self.exported_from(file, name, &mut seen, &mut found);
+                self.exported_from(&self.by_name, file, name, &mut seen, &mut found);
             }
             found
         } else {
@@ -988,7 +1044,13 @@ impl Definitions {
         if cs.as_value {
             found.retain(|id| !self.consts.contains(id)); // 設定値を渡しただけの物を callback 候補にしない
         }
-        let target = found.iter().next().copied().filter(|_| found.len() == 1);
+        let mut target = found.iter().next().copied().filter(|_| found.len() == 1);
+        if cs.lang == LANG_TS && !cs.is_method && target.is_none() {
+            target = self.implementation(&found);
+        }
+        if cs.self_recv && !cs.as_value && known && target.is_none() {
+            target = self.receiver_target(cs); // 継承元の method と overload
+        }
         // 値の参照先が一意でも実行される保証は無い。call として確定しない。
         let res = match target {
             None if !known => unknown,
@@ -999,13 +1061,24 @@ impl Definitions {
         (target, res)
     }
 
+    /// TS の overload は、同じ関数の宣言が同じ場所に並ぶ。最後が実装。
+    fn implementation(&self, found: &HashSet<EntityId>) -> Option<EntityId> {
+        let place = self.place(*found.iter().next()?);
+        let overloads = self.by_name.get(&(LANG_TS, place.1))?.iter().filter(|d| found.contains(&d.id));
+        let same = |d: &Definition| !d.is_type && !d.is_const && d.file == place.0;
+        let all: Vec<&Definition> = overloads.collect();
+        let last = all.iter().max_by_key(|d| self.line(d.id))?;
+        // 関数の中・`{}` の中の同名は、並んでいても別の関数でありうる
+        (all.len() == found.len() && all.iter().all(|d| same(d) && d.nested_in.is_empty())).then_some(last.id)
+    }
+
     /// どこかの file が import / re-export している定義。別の名前 (default import・`as`) でも拾う。
     pub(crate) fn imported(&self) -> HashSet<EntityId> {
         let mut out = HashSet::new();
         for (&file, exports) in &self.exports {
             for e in exports.iter().filter(|e| !e.module.is_empty() && e.local != STAR_EXPORT) {
                 for from in self.module_files(file, &e.module) {
-                    self.exported_from(from, &e.local, &mut HashSet::new(), &mut out);
+                    self.exported_from(&self.by_name, from, &e.local, &mut HashSet::new(), &mut out);
                 }
             }
         }
@@ -1013,13 +1086,13 @@ impl Definitions {
     }
 
     /// file が `name` として公開している定義。`export { a as name } from` と `export *` を順にたどる。
-    fn exported_from(&self, file: EntityId, name: &str, seen: &mut HashSet<(EntityId, String)>, out: &mut HashSet<EntityId>) {
+    fn exported_from(&self, space: &ByName, file: EntityId, name: &str, seen: &mut HashSet<(EntityId, String)>, out: &mut HashSet<EntityId>) {
         if !seen.insert((file, name.to_string())) {
             return;
         }
         let before = out.len();
         let mut top_level = |name: &str, need_export: bool| {
-            let defs = self.by_name.get(&(LANG_TS, name.to_string())).map_or(&[][..], Vec::as_slice);
+            let defs = space.get(&(LANG_TS, name.to_string())).map_or(&[][..], Vec::as_slice);
             out.extend(
                 defs.iter()
                     .filter(|d| d.file == file && d.container.is_empty() && d.nested_in.is_empty() && (d.exported || !need_export))
@@ -1033,14 +1106,14 @@ impl Definitions {
         }
         for e in exports.iter().filter(|e| e.exported == name && !e.module.is_empty()) {
             for next in self.module_files(file, &e.module) {
-                self.exported_from(next, &e.local, seen, out);
+                self.exported_from(space, next, &e.local, seen, out);
             }
         }
         // 明示の export が `export *` より優先。default は `export *` を通らない。
         if out.len() == before && name != DEFAULT_EXPORT {
             for e in exports.iter().filter(|e| e.exported == STAR_EXPORT) {
                 for next in self.module_files(file, &e.module) {
-                    self.exported_from(next, name, seen, out);
+                    self.exported_from(space, next, name, seen, out);
                 }
             }
         }
