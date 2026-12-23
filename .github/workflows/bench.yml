@@ -3,6 +3,10 @@ name: bench
 # 手元の負荷に左右されない計測。結果は artifact と job summary に出る (repo への反映は人が見てから)。
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: typescript = TypeScript コンパイラとの答え合わせだけ
+        default: ""
 
 permissions:
   contents: read
@@ -13,6 +17,7 @@ env:
 
 jobs:
   rust:
+    if: ${{ inputs.only != 'typescript' }}
     strategy:
       fail-fast: false
       matrix:

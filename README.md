@@ -255,9 +255,10 @@ fixed random seed, methodology self-described next to every table. Full output:
 accuracy has its own suite: `kenning bench infer` (in a freshly baked repo).
 
 **TypeScript, checked against the compiler** ([bench/VS-TSC.md](bench/VS-TSC.md), `./bench/vs-tsc.sh`): on
-excalidraw and hono, kenning confirmed 14,264 calls and **0** went to a different target than the TypeScript
-compiler's. Of the calls the compiler resolves inside the repo, kenning confirms 82 % on excalidraw and 74 % on
-hono. Nearly all the rest are listed as candidates (3 % on hono are not listed).
+excalidraw, hono, typeorm and rxjs, kenning confirmed 27,416 calls, and the check found **0** that go to a different
+target than the TypeScript compiler's. One of them shares its line with a same-named call to another target, so the
+check cannot judge it. Of the calls the compiler resolves inside the repo, kenning confirms 82 % on excalidraw, 74 %
+on hono, 22 % on typeorm and 18 % on rxjs. Nearly all the rest are listed as candidates (3 % on hono are not listed).
 
 **Real agents, not models** ([bench/AGENT-AB.md](bench/AGENT-AB.md), `./bench/agent-ab.sh`): the byte
 ratios below model the grep route. To check what an agent actually gains, headless Claude (Opus) solved
