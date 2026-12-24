@@ -456,15 +456,24 @@ pub(crate) fn pick_sinfo_snap<'a>(snaps: &'a [SinfoSnap], spec: &str) -> Option<
     })
 }
 
-/// sinfo の snap (= build として整合する module の組) 時点の snapshot。`sf write snap` で書き出す
-/// (project には触らない)。cache の鍵は contentDigest。戻り値 = (snapshot, 見出し用の名前)。
-fn sinfo_snap_snapshot(db: &str, root: &str, spec: &str) -> Result<(Snapshot, String), String> {
-    if !Path::new(root).join(".sinfo").is_dir() {
-        return Err(format!("{root} is not a sinfo project (no .sinfo)"));
-    }
-    let out = std::process::Command::new("sf").args(["snap", "list", "--json", "-n", "200"]).current_dir(root).output()
+/// `sf` を `root` で動かして stdout を返す。失敗したら sf の言う理由 (stderr) をそのまま返す。
+fn sf(root: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("sf").args(args).current_dir(root).output()
         .map_err(|e| format!("cannot start sf: {e}"))?;
-    let snaps = parse_sinfo_snaps(&String::from_utf8_lossy(&out.stdout));
+    if !out.status.success() {
+        return Err(format!("sf {} failed: {}", args[..2].join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// sinfo の snap (= build として整合する module の組) 時点の snapshot。`sf snap export` で書き出す
+/// (project には触らない)。`sf write snap --dest` は project root でしか動かず、作業場所では断られる。
+/// cache の鍵は contentDigest。戻り値 = (snapshot, 見出し用の名前)。
+fn sinfo_snap_snapshot(db: &str, root: &str, spec: &str) -> Result<(Snapshot, String), String> {
+    if !is_sinfo_root(root) {
+        return Err(format!("{root} is not a sinfo project or workspace (no .sinfo / .sinfo-place.json)"));
+    }
+    let snaps = parse_sinfo_snaps(&sf(root, &["snap", "list", "--json", "-n", "200"])?);
     let snap = pick_sinfo_snap(&snaps, spec).ok_or_else(|| {
         if spec.is_empty() { "no snaps at all".to_string() } else { format!("snap \"{spec}\" not found (id / short id / label)") }
     })?;
@@ -472,9 +481,7 @@ fn sinfo_snap_snapshot(db: &str, root: &str, spec: &str) -> Result<(Snapshot, St
     let name = format!("snap {} ({})", snap.label, &short[..short.len().min(8)]);
     let key = if snap.digest.is_empty() { snap.id.clone() } else { snap.digest.clone() };
     let s = cached_tree_snapshot(db, root, "sinfo", &key, &name, |tree| {
-        std::process::Command::new("sf").args(["write", "snap", &snap.id, "--dest"]).arg(tree).current_dir(root)
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .status().map(|st| st.success()).unwrap_or(false)
+        sf(root, &["snap", "export", &snap.id, &tree.to_string_lossy()]).inspect_err(|e| eprintln!("# {e}")).is_ok()
     })?;
     Ok((s, name))
 }

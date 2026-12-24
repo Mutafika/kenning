@@ -169,7 +169,7 @@ kenning bake                        run rust-analyzer once, ingest SCIP → RA-g
 kenning changes --since HEAD        semantic diff of uncommitted work: broken references, signature
                                     changes (+ caller count), newly dead / unwired definitions, callers
                                     that dropped to 0. --since takes any git ref, a sinfo snap
-                                    (`snap` / `snap:<id|label>`) or a token; --cursor <name> keeps a
+                                    (`snap` / `snap:<id|label>`, also inside a workspace) or a token; --cursor <name> keeps a
                                     moving baseline; --json for NDJSON. Cheap mid-refactor check —
                                     `cargo check` stays the final gate
 kenning stats   [path:<substr>]     index size + resolution breakdown; path: narrows to a subtree

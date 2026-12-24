@@ -526,6 +526,50 @@ fn queries_inside_a_sinfo_place_read_the_place_not_the_git_root() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
+/// sinfo の作業場所でも `changes --since snap` が効く。前は `.sinfo/` が無いだけで断っていた。
+/// 偽の `sf` は本物 (0.62.0) と同じく、作業場所での `write snap` を断り `snap export` を通す。
+#[cfg(unix)]
+#[test]
+fn changes_since_snap_works_inside_a_sinfo_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tmp();
+    let place = tmp();
+    let lib = place.join("src/lib.rs");
+    std::fs::write(place.join("Cargo.toml"), CARGO_TOML).unwrap();
+    std::fs::write(&lib, "pub fn shared(x: u8, y: u8) {}\n").unwrap();
+    std::fs::write(place.join(".sinfo-place.json"), "{}").unwrap();
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("sf"), r#"#!/bin/sh
+if grep -q moved .sinfo-place.json; then echo "Error: not a Sinfo project: /moved" >&2; exit 1; fi
+case "$1 $2" in
+  "snap list") echo '[ { "id": "snap_aaa111", "label": "first", "contentDigest": "d1" } ]' ;;
+  "snap export") mkdir -p "$4/src" && cp Cargo.toml "$4/" && echo 'pub fn shared(x: u8) {}' > "$4/src/lib.rs" ;;
+  *) echo "Error: this command changes the project root, and this is a workspace" >&2; exit 1 ;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(bin.join("sf"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let changes = |spec: &str| {
+        let out = kenning().args(["changes", "--since", spec]).current_dir(place.join("src"))
+            .env("HOME", &home).env("PATH", &path).env_remove("KENNING_DB").output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for spec in ["snap", "snap:aaa1", "snap:first"] {
+        let (ok, out, err) = changes(spec);
+        assert!(ok, "{spec}: {err}");
+        assert!(out.contains("snap first (aaa111)") && out.contains("sig 1"), "{spec}:\n{out}");
+        let shown = std::fs::canonicalize(&lib).unwrap();
+        assert!(out.contains(&format!("{}:1\tsig\tshared", shown.display())), "作業場所の path で出ていない:\n{out}");
+    }
+    // sf が断った時は「snap が無い」ではなく sf の理由を出す
+    std::fs::write(place.join(".sinfo-place.json"), "{\"projectRoot\": \"/moved\"}").unwrap();
+    let (ok, _, err) = changes("snap");
+    assert!(!ok && err.contains("not a Sinfo project: /moved"), "{err}");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&place);
+}
+
 /// `kenning … | head` で読み手が先に閉じても panic しない (前は exit 101 + `failed printing to stdout:
 /// Broken pipe`)。grep / rg と同じく SIGPIPE で黙って終わる。
 #[cfg(unix)]

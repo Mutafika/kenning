@@ -18,7 +18,15 @@ pub(crate) fn hash_u32(s: &str) -> u32 {
 /// `<git root>/.sinfo-places/<名前>/<project>/` にできる。`.git` だけを見ると作業場所の中で引いても
 /// git root の 1 つの索引 (隠し dir の `.sinfo-places` は入らない) を使い、作業場所で直している中身ではなく
 /// root 側の古い中身を返していた (AreYouYNG で再現、sinfo-stack の session からの報告)。
-const ROOT_MARKERS: [&str; 3] = [".sinfo-place.json", ".sinfo", ".git"];
+const ROOT_MARKERS: [&str; 3] = [SINFO_MARKERS[0], SINFO_MARKERS[1], ".git"];
+
+/// sinfo が管理する dir の印: 作業場所の記録 / project の置き場。
+const SINFO_MARKERS: [&str; 2] = [".sinfo-place.json", ".sinfo"];
+
+/// `root` が sinfo の project か作業場所か (= そこで `sf` が引けるか)。
+pub(crate) fn is_sinfo_root(root: &str) -> bool {
+    SINFO_MARKERS.iter().any(|m| Path::new(root).join(m).exists())
+}
 
 /// repo root を推定: 最寄りの境界 (ROOT_MARKERS のどれか) を持つ祖先、無ければ最上位のプロジェクト manifest を
 /// 持つ祖先。どちらも無ければ None (= 誤爆防止で自動 index しない)。儀式ゼロ (P-A) の要。
